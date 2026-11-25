@@ -1,0 +1,27 @@
+{
+ "features": [
+  "m",
+  "s",
+  "p",
+  "s_cov",
+  "s_shape",
+  "p_support"
+ ],
+ "coef": [
+  4.803150405446559,
+  0.9003054612009922,
+  0.6297048472817612,
+  1.7592878205752105,
+  2.8533659772694953,
+  0.380051348133728
+ ],
+ "intercept": -6.397272681155119,
+ "C": 0.3,
+ "trained_on": [
+  "HAIRD-120",
+  "HAIRD-30",
+  "MOLPG-40",
+  "SWEPF-120"
+ ],
+ "note": "class_weight=balanced logistic regression on standard mixtures (benchmarks/tune_fusion.py)"
+}

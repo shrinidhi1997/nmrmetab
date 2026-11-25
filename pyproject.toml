@@ -1,0 +1,56 @@
+[build-system]
+requires = ["setuptools>=77", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "nmrmetab"
+version = "0.5.1"
+description = "1D and 2D NMR metabolomics: vendor-format reading, processing, compound identification, quantification and statistics"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "BSD-3-Clause"
+license-files = ["LICENSE"]
+authors = [{ name = "shrinidhi bhat" }]
+keywords = ["NMR", "metabolomics", "spectroscopy", "chemometrics", "Bruker", "HSQC", "qNMR"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Intended Audience :: Science/Research",
+    "Topic :: Scientific/Engineering :: Chemistry",
+    "Operating System :: OS Independent",
+]
+dependencies = [
+    "numpy>=1.24",
+    "scipy>=1.10",
+    "pandas>=2.0",
+    "scikit-learn>=1.3",
+    "statsmodels>=0.14",
+    "matplotlib>=3.7",
+    "nmrglue>=0.10",
+]
+
+[project.optional-dependencies]
+gui = ["PySide6-Essentials>=6.5", "pyqtgraph>=0.13"]
+excel = ["openpyxl>=3.1"]
+dev = ["pytest>=7", "pytest-qt>=4", "build", "twine", "pyinstaller>=6"]
+
+[project.urls]
+Documentation = "https://github.com/shrinidhi1997/nmrmetab#readme"
+
+[project.scripts]
+nmrmetab = "nmrmetab.cli:main"
+
+[project.gui-scripts]
+nmrmetab-gui = "nmrmetab.gui.app:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+nmrmetab = ["data/*.json.gz", "data/*.json", "data/*.png"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "realdata: tests that need the local Bruker datasets (skipped if absent)",
+    "gui: tests that need PySide6 and a display",
+]

@@ -1,0 +1,5 @@
+[console_scripts]
+nmrmetab = nmrmetab.cli:main
+
+[gui_scripts]
+nmrmetab-gui = nmrmetab.gui.app:main

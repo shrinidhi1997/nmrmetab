@@ -1,0 +1,32 @@
+__pycache__/
+*.pyc
+.venv/
+build/
+dist/
+*.egg-info/
+.pytest_cache/
+benchmarks/cache/
+*.nmrproj
+nmrmetab_out/
+nmrmetab_*/
+
+# build outputs (publish the exe zip as a GitHub Release asset instead)
+dist_pypi/
+*.zip
+*.spec.bak
+
+# personal / machine-specific files - never commit
+CLAUDE.md
+.claude/
+tests/local_data_root.txt
+.env
+*.local.json
+
+# raw data and analysis outputs
+*.raw
+*.mzML
+*.mzXML
+*.cdf
+*.npz
+fid
+ser
