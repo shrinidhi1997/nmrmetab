@@ -16,7 +16,7 @@ raw FID / ser  ──►  processing  ──►  dataset  ──►  identificat
 
 | Who | How |
 |---|---|
-| Researchers on Windows | download `nmrmetab-<version>-windows.zip`, unzip, run `nmrmetab.exe` (no Python needed); `nmrmetab-cli.exe` in the same folder runs the command-line tools |
+| Researchers on Windows | download `nmrmetab-<version>-windows.zip` from release section, unzip, run `nmrmetab.exe` (no Python needed); `nmrmetab-cli.exe` in the same folder runs the command-line tools |
 | Python users (scripting) | `pip install nmrmetab` |
 | Python users + GUI | `pip install "nmrmetab[gui]"` then `nmrmetab-gui` |
 | Developers | `pip install -e ".[gui,dev]"` then `pytest` |
