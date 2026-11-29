@@ -1,8 +1,7 @@
 # nmrmetab
 
 **1D and 2D NMR metabolomics — from raw vendor data to identified, quantified
-metabolites and statistics.** A GUI-free scientific core library, a
-command-line interface, and a PySide6 desktop application (Windows `.exe`).
+metabolites and statistics.**  desktop application (Windows `.exe`) for NMR metabolomics.
 
 ```
 raw FID / ser  ──►  processing  ──►  dataset  ──►  identification  ──►  quantification  ──►  statistics
@@ -16,7 +15,7 @@ raw FID / ser  ──►  processing  ──►  dataset  ──►  identificat
 
 | Who | How |
 |---|---|
-| Researchers on Windows | download `nmrmetab-<version>-windows.zip` from release section, unzip, run `nmrmetab.exe` (no Python needed); `nmrmetab-cli.exe` in the same folder runs the command-line tools |
+| Researchers on Windows | download `nmrmetab-<version>-windows.zip` from release section on the right side of this page, unzip, run `nmrmetab.exe` (no Python needed); `nmrmetab-cli.exe` in the same folder runs the command-line tools |
 | Python users (scripting) | `pip install nmrmetab` |
 | Python users + GUI | `pip install "nmrmetab[gui]"` then `nmrmetab-gui` |
 | Developers | `pip install -e ".[gui,dev]"` then `pytest` |
