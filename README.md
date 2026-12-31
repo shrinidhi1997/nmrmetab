@@ -1,7 +1,6 @@
 # nmrmetab
 
-**1D and 2D NMR metabolomics — from raw vendor data to identified, quantified
-metabolites and statistics.**  desktop application (Windows `.exe`) for NMR metabolomics.
+**1D and 2D NMR metabolomics — desktop application (Windows `.exe`) for NMR metabolomics. Download .exe file from release section on the right top corner of the page .
 
 ```
 raw FID / ser  ──►  processing  ──►  dataset  ──►  identification  ──►  quantification  ──►  statistics
