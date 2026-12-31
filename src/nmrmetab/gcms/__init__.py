@@ -19,3 +19,15 @@ from .match import LibraryIndex, MatchConfig, identify_peaks, search_spectrum  #
 from .processing import (GCMSConfig, GCPeak, assign_ri, detect_peaks, find_alkanes, peak_table,  # noqa: F401
                          retention_index)
 from .batch import GCMSResult, align_samples, analyse, analyse_one, simulate_run  # noqa: F401
+from .library import MANUAL_SOURCES, OPEN_SOURCES, fetch_all  # noqa: F401
+from .processing import (FIEHN_FAME_RI, align_retention_times, find_fames, find_markers,  # noqa: F401
+                         recover_hidden_peaks)
+from .batch import find_named_standards  # noqa: F401
+from .scope import DATA_TYPES, GC_PANELS, LibraryScope, parent_name, scope_mask, scope_summary  # noqa: F401
+from .contaminants import CATEGORIES, ContaminantConfig, classify_name, classify_spectrum  # noqa: F401
+from .batch import build_table  # noqa: F401
+from .batch import fill_gaps, merge_derivative_forms  # noqa: F401
+from .convert import FORMATS as CONVERT_FORMATS, find_msconvert, is_vendor, to_open_format  # noqa: F401
+from .convert import convert as convert_runs  # noqa: F401
+from .standards import FAME37, Reference, apply_reference, assign_fame37, saturated_ladder  # noqa: F401
+from .job import BatchJob, BatchOutput, run_batch_job  # noqa: F401

@@ -24,8 +24,8 @@ MZ_MAX = 1000
 
 @dataclass
 class MatchConfig:
-    mz_power: float = 3.0           # Stein & Scott weights for EI identity search
-    int_power: float = 0.6
+    mz_power: float = 1.3           # Stein & Scott weights for EI identity search
+    int_power: float = 0.53
     top_hits: int = 5
     prefilter: int = 200            # candidates passed from the fast dot product to the composite score
     min_match: int = 600            # hits below this match factor are not reported
@@ -34,12 +34,17 @@ class MatchConfig:
     use_ri: bool = True
     mz_min: int = 35                # ignore low masses (air/water/CO2) in both spectra
     include_predicted: bool = True
+    min_library_ions: int = 0       # drop sparse library records (< n ions at m/z >= mz_min); 5 is a good value
+    ignore_mz: tuple = ()           # masses removed from the data (air, bleed): also ignored in the library
+    mw_check: bool = False          # reject hits contradicted by query ions above the library MW
 
 
 def _weighted(mz, it, cfg: MatchConfig) -> np.ndarray:
     v = np.zeros(MZ_MAX + 1)
     k = np.floor(np.asarray(mz, float) + 0.3).astype(int)
     ok = (k >= cfg.mz_min) & (k <= MZ_MAX)
+    if cfg.ignore_mz:
+        ok &= ~np.isin(k, np.asarray(cfg.ignore_mz, int))
     np.maximum.at(v, k[ok], np.asarray(it, float)[ok])
     if v.max() > 0:
         v = v / v.max() * 999
@@ -51,32 +56,70 @@ def _weighted(mz, it, cfg: MatchConfig) -> np.ndarray:
 class LibraryIndex:
     """Precomputed, normalised library matrix for fast searching."""
 
-    def __init__(self, library, cfg: MatchConfig | None = None):
+    def __init__(self, library, cfg: MatchConfig | None = None, scope=None):
         self.cfg = cfg or MatchConfig()
-        self.entries = [e for e in library if self.cfg.include_predicted or "predicted" not in e.tags]
-        from scipy import sparse
-        rows, cols, vals = [], [], []
-        for i, e in enumerate(self.entries):
-            w = _weighted(e.mz, e.intensity, self.cfg)
-            nz = np.nonzero(w)[0]
-            n = np.linalg.norm(w[nz])
-            if n > 0:
-                rows.append(np.full(nz.size, i)); cols.append(nz); vals.append(w[nz] / n)
-        shape = (len(self.entries), MZ_MAX + 1)
-        if rows:
-            self.Wn = sparse.csr_matrix((np.concatenate(vals).astype(np.float32),
-                                         (np.concatenate(rows), np.concatenate(cols))), shape=shape)
+        self.scope = scope
+        lib = list(library)
+        keep = np.ones(len(lib), bool)
+        if scope is not None and getattr(scope, "active", False):
+            from .scope import scope_mask
+            m = scope_mask(library, scope)
+            if scope.mode == "restrict":
+                keep &= m
         else:
-            self.Wn = sparse.csr_matrix(shape, dtype=np.float32)
+            m = np.ones(len(lib), bool)
+        for i, e in enumerate(lib):
+            if not self.cfg.include_predicted and "predicted" in e.tags:
+                keep[i] = False
+            elif self.cfg.min_library_ions and \
+                    int((np.asarray(e.mz) >= self.cfg.mz_min).sum()) < self.cfg.min_library_ions:
+                keep[i] = False
+        self.entries = [e for e, k in zip(lib, keep) if k]
+        self.in_scope = m[keep]
+        from scipy import sparse
+        self.Wn, self.norm = self._matrix()
         self.ri = np.array([e.ri if e.ri is not None else np.nan for e in self.entries])
         self.ri_sys = np.array([e.ri_system or "" for e in self.entries])
 
     def __len__(self):
         return len(self.entries)
 
-    def weighted(self, j: int) -> np.ndarray:
-        e = self.entries[j]
-        return _weighted(e.mz, e.intensity, self.cfg)
+    def _matrix(self):
+        """Normalised weighted spectra (sparse, one row per entry) and their norms."""
+        from scipy import sparse
+        cfg, n = self.cfg, len(self.entries)
+        shape = (n, MZ_MAX + 1)
+        size = np.array([len(e.mz) for e in self.entries], np.int64)
+        if not n or not size.sum():
+            return sparse.csr_matrix(shape, dtype=np.float32), np.zeros(n)
+        row = np.repeat(np.arange(n), size)
+        mz = np.concatenate([np.asarray(e.mz, float) for e in self.entries])
+        it = np.concatenate([np.asarray(e.intensity, float) for e in self.entries])
+        k = np.floor(mz + 0.3).astype(np.int64)
+        ok = (k >= cfg.mz_min) & (k <= MZ_MAX) & (it > 0)
+        if cfg.ignore_mz:
+            ok &= ~np.isin(k, np.asarray(cfg.ignore_mz, int))
+        row, k, it = row[ok], k[ok], it[ok]
+        key = row * (MZ_MAX + 1) + k                     # largest value per entry and mass
+        o = np.lexsort((-it, key))
+        key, it = key[o], it[o]
+        first = np.r_[True, key[1:] != key[:-1]] if key.size else np.zeros(0, bool)
+        key, it = key[first], it[first]
+        row, k = key // (MZ_MAX + 1), key % (MZ_MAX + 1)
+        top = np.zeros(n)
+        np.maximum.at(top, row, it)
+        w = (it / top[row] * 999) ** cfg.int_power * k.astype(float) ** cfg.mz_power
+        norm = np.sqrt(np.bincount(row, w ** 2, minlength=n))
+        return sparse.csr_matrix(((w / norm[row]).astype(np.float32), (row, k)), shape=shape), norm
+
+    def weighted(self, j: int, ignore=()) -> np.ndarray:
+        """Weighted library spectrum on the nominal-mass axis, without the masses ``ignore``."""
+        a, b = self.Wn.indptr[j], self.Wn.indptr[j + 1]
+        v = np.zeros(MZ_MAX + 1)
+        v[self.Wn.indices[a:b]] = self.Wn.data[a:b] * self.norm[j]
+        if len(ignore):
+            v[np.asarray(ignore, int)] = 0
+        return v
 
 
 def _dot(u, l):
@@ -116,12 +159,15 @@ def search_spectrum(mz, intensity, index: LibraryIndex, ri: float | None = None,
     un = u / (np.linalg.norm(u) or 1)
     fast = np.asarray(index.Wn @ un.astype(np.float32)).ravel()
     cand = np.argsort(-fast)[: cfg.prefilter]
+    ignore = [m for m in cfg.ignore_mz if 0 <= m <= MZ_MAX]
     rows = []
     for j in cand:
         if fast[j] <= 0.3:
             break
         e = index.entries[j]
-        mf, rmf = composite(u, index.weighted(j))
+        if cfg.mw_check and e.mw and not _mw_consistent(mz, intensity, e.mw):
+            continue
+        mf, rmf = composite(u, index.weighted(j, ignore))
         dri, pen = np.nan, 0.0
         if cfg.use_ri and ri is not None and np.isfinite(index.ri[j]):
             lri = index.ri[j]
@@ -134,8 +180,11 @@ def search_spectrum(mz, intensity, index: LibraryIndex, ri: float | None = None,
             if np.isfinite(q):
                 dri = q - lri
                 pen = cfg.ri_penalty * max(0.0, abs(dri) / scale - cfg.ri_window)
+        in_scope = bool(index.in_scope[j])
+        if not in_scope:
+            pen += getattr(index.scope, "penalty", 0.0)
         score = max(0.0, 0.7 * mf + 0.3 * rmf - pen)
-        rows.append({"name": e.name, "score": round(score, 1), "match_factor": round(mf, 1),
+        rows.append({"name": e.name, "score": round(score, 1), "in_scope": in_scope, "match_factor": round(mf, 1),
                      "reverse_match": round(rmf, 1), "ri_library": None if not np.isfinite(index.ri[j]) else index.ri[j],
                      "delta_ri": None if not np.isfinite(dri) else round(float(dri), 1),
                      "formula": e.formula, "inchikey": e.inchikey, "derivative": e.derivative,
@@ -152,6 +201,18 @@ def search_spectrum(mz, intensity, index: LibraryIndex, ri: float | None = None,
     return df.head(cfg.top_hits).reset_index(drop=True)
 
 
+def _mw_consistent(mz, intensity, mw) -> bool:
+    """False when the query has ions the library compound cannot produce
+    (>= 5 % above MW + 2, or >= 20 % above MW): a co-eluting heavier compound
+    or a wrong hit."""
+    mz = np.asarray(mz, float)
+    it = np.asarray(intensity, float)
+    if not it.size or it.max() <= 0:
+        return True
+    rel = it / it.max()
+    return not (np.any(rel[mz > mw + 2.5] >= 0.05) or np.any(rel[mz > mw + 0.5] >= 0.20))
+
+
 def _confidence(row) -> float:
     mf, rmf = row["match_factor"], row["reverse_match"]
     s = 1 / (1 + np.exp(-(0.6 * mf + 0.4 * rmf - 760) / 45))
@@ -160,6 +221,8 @@ def _confidence(row) -> float:
         s *= 1.0 if abs(d) <= 10 else 0.85 if abs(d) <= 30 else 0.5
     if row.get("predicted"):
         s *= 0.8
+    if row.get("in_scope") is False:
+        s *= 0.7
     return float(round(s, 4))
 
 
@@ -174,7 +237,7 @@ def identify_peaks(peaks, index: LibraryIndex, cfg: MatchConfig | None = None,
         if hits.empty or hits["match_factor"].iloc[0] < cfg.min_match:
             base.update(name="unknown", score=None, match_factor=None, reverse_match=None, probability=None,
                         delta_ri=None, confidence=0.0, msi_level=4, alternatives="", formula="", source="",
-                        lib_index=None)
+                        lib_index=None, in_scope=None)
         else:
             h = hits.iloc[0]
             conf = _confidence(h)
@@ -185,7 +248,7 @@ def identify_peaks(peaks, index: LibraryIndex, cfg: MatchConfig | None = None,
                         confidence=conf, msi_level=level, formula=h["formula"], source=h["source"],
                         alternatives="; ".join(f"{n} ({s:.0f})" for n, s in zip(hits["name"].iloc[1:4],
                                                                               hits["score"].iloc[1:4])),
-                        lib_index=int(h["lib_index"]))
+                        lib_index=int(h["lib_index"]), in_scope=bool(h.get("in_scope", True)))
         rows.append(base)
     df = pd.DataFrame(rows)
     if not df.empty:

@@ -14,6 +14,8 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog
                                QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox,
                                QPushButton, QSpinBox, QTableView, QVBoxLayout, QWidget)
 
+from .. import errorlog  # noqa: E402
+
 pg.setConfigOptions(antialias=True, background="w", foreground="k")
 log = logging.getLogger("nmrmetab")
 
@@ -33,8 +35,9 @@ class WorkerSignals(QObject):
 class Worker(QRunnable):
     """Run ``fn(*args, progress=cb, **kw)`` in the thread pool."""
 
-    def __init__(self, fn, *args, use_progress=False, **kw):
+    def __init__(self, fn, *args, use_progress=False, operation="", **kw):
         super().__init__()
+        self.operation = operation
         self.fn, self.args, self.kw = fn, args, kw
         self.signals = WorkerSignals()
         self.use_progress = use_progress
@@ -45,6 +48,7 @@ class Worker(QRunnable):
                 self.kw["progress"] = lambda i, n, m: self.signals.progress.emit(i, n, str(m))
             res = self.fn(*self.args, **self.kw)
         except Exception as exc:  # pragma: no cover - surfaced to UI
+            errorlog.record(exc, operation=self.operation)
             self.signals.error.emit(f"{exc}\n\n{traceback.format_exc()}")
             return
         self.signals.finished.emit(res)
@@ -54,11 +58,20 @@ _ACTIVE: set = set()  # keep Python references alive until the worker reports ba
 
 
 def run_async(parent, fn, *args, on_done=None, progress=False, busy_text="Working...", **kw):
-    """Start a worker; shows status text and routes errors to a message box."""
-    w = Worker(fn, *args, use_progress=progress, **kw)
+    """Start a worker; shows status text and routes errors to a message box and the
+    error log. A long task (``progress``) that is still running is not started twice."""
+    key = (id(parent), getattr(fn, "__code__", None) or getattr(getattr(fn, "__func__", None), "__code__", fn))
+    win = parent.window()
+    if progress:
+        for old in _ACTIVE:
+            if old.key == key:
+                if hasattr(win, "status"):
+                    win.status.setText(f"{busy_text} is already running - please wait")
+                return old
+    w = Worker(fn, *args, use_progress=progress, operation=busy_text.rstrip(". "), **kw)
+    w.key = key if progress else None
     w.setAutoDelete(False)
     _ACTIVE.add(w)
-    win = parent.window()
     if hasattr(win, "set_busy"):
         win.set_busy(True, busy_text)
         w.signals.progress.connect(lambda i, n, m: win.show_progress(i, n, m))
@@ -71,13 +84,13 @@ def run_async(parent, fn, *args, on_done=None, progress=False, busy_text="Workin
             try:
                 on_done(res)
             except Exception as exc:
+                errorlog.record(exc, operation=w.operation + " (showing the result)")
                 error_box(parent, f"{exc}\n\n{traceback.format_exc()}")
 
     def err(msg):
         _ACTIVE.discard(w)
         if hasattr(win, "set_busy"):
             win.set_busy(False)
-        log.error(msg)
         error_box(parent, msg)
 
     w.signals.finished.connect(done)
@@ -91,7 +104,13 @@ def error_box(parent, msg):
     box = QMessageBox(QMessageBox.Warning, "nmrmetab", short, parent=parent)
     if "\n\n" in msg:
         box.setDetailedText(msg)
+    win = parent.window() if parent is not None else None
+    show = box.addButton("Open error log", QMessageBox.ActionRole) \
+        if "\n\n" in msg and hasattr(win, "show_error_log") else None
+    box.addButton(QMessageBox.Ok)
     box.exec()
+    if show is not None and box.clickedButton() is show:
+        win.show_error_log()
 
 
 # --------------------------------------------------------------- table model
@@ -459,8 +478,8 @@ def help_button(title, text, parent=None) -> QPushButton:
     b = QPushButton("?")
     b.setFixedSize(20, 20)
     b.setToolTip(text.split("\n")[0])
-    b.setStyleSheet("QPushButton{border-radius:10px;border:1px solid #A9C3E0;color:#4A6F99;font-weight:bold;"
-                    "background:#F1F6FC;padding:0} QPushButton:hover{background:#FBE6D6;color:#7A4A2A}")
+    b.setStyleSheet("QPushButton{border-radius:10px;border:1px solid #C9BFAF;color:#6E6457;font-weight:bold;"
+                    "background:#F6F3EE;padding:0} QPushButton:hover{background:#FBE6D6;color:#7A4A2A}")
     b.clicked.connect(lambda: _show_help(b.window(), title, text))
     return b
 
@@ -614,10 +633,10 @@ def install_wheel_guard(app):
 
 # ------------------------------------------------------------------- UI themes
 UI_THEMES = {
-    "Soft (default)": {"bg": "#F7F8FB", "panel": "#FFFFFF", "text": "#2E3440", "btn": "#E3ECF6",
-                       "btn_text": "#2C3E55", "btn_border": "#C4D5E8", "hover": "#FBE6D6", "tab": "#EEF2F7",
-                       "tab_sel": "#D7E5F4", "tab_line": "#94B6DB", "group": "#5B7DA3", "sel": "#D7E5F4",
-                       "chunk": "#A9D6BC", "dock": "#E6EEF7"},
+    "Soft (default)": {"bg": "#F8F7F4", "panel": "#FFFFFF", "text": "#34312C", "btn": "#EDEAE4",
+                       "btn_text": "#45403A", "btn_border": "#D8D2C8", "hover": "#FBE6D6", "tab": "#F1EEE9",
+                       "tab_sel": "#E4DED3", "tab_line": "#B9AD9A", "group": "#6E6457", "sel": "#E6E0D6",
+                       "chunk": "#A9D6BC", "dock": "#EFEBE5"},
     "Sage & peach": {"bg": "#F6F9F6", "panel": "#FFFFFF", "text": "#2F3A33", "btn": "#E0EFE4",
                      "btn_text": "#2E4A38", "btn_border": "#BFDCC8", "hover": "#FBE3D2", "tab": "#EDF4EF",
                      "tab_sel": "#D4EBDC", "tab_line": "#8FC4A1", "group": "#5D8C6E", "sel": "#D4EBDC",
@@ -638,9 +657,53 @@ UI_THEMES = {
 }
 DEFAULT_UI_THEME = "Soft (default)"
 
+# Each window has its own (non-blue) colour: start = warm sand, 1H NMR = teal,
+# 2D NMR = plum, GC-MS = amber, results = rose. Per window: pale background,
+# soft fill (selected tab, pressed button), line (borders, scrollbars), text.
+WINDOW_ACCENTS = {
+    "home":    {"pale": "#F6F0E6", "soft": "#EADCC5", "line": "#C4A478", "text": "#76552A"},
+    "1h":      {"pale": "#E6F4F1", "soft": "#C6E6DF", "line": "#5DAE9F", "text": "#2A6A5F"},
+    "2d":      {"pale": "#F3EBF6", "soft": "#E2D0EA", "line": "#AC7DC2", "text": "#66407A"},
+    "gcms":    {"pale": "#FDF1E2", "soft": "#F6DDBC", "line": "#DF9F55", "text": "#87531A"},
+    "results": {"pale": "#FBEBED", "soft": "#F3D0D5", "line": "#D47F8B", "text": "#8A3A48"},
+}
+WINDOW_COLOURS = {"on": True}   # View > "Colour each window differently"
+
 # gentle colours for the data-type workspaces (start screen cards, header strip)
-MODE_COLORS = {"1h": ("#DCEAF7", "#3E6390"), "2d": ("#E7E0F4", "#5E4F8F"), "gcms": ("#DDEFE3", "#3F7254"),
-               "results": ("#FBE7D7", "#8C5A36"), "home": ("#EEF2F7", "#46566B")}
+MODE_COLORS = {k: (v["soft"], v["text"]) for k, v in WINDOW_ACCENTS.items()}
+
+
+def window_stylesheet(mode: str, theme: str | None = None) -> str:
+    """Stylesheet that tints one window (workspace / start / results page) in its
+    own colour on top of the application theme."""
+    a = WINDOW_ACCENTS.get(mode)
+    if a is None or not WINDOW_COLOURS["on"]:
+        return ""
+    plain = theme == "Plain (system)"
+    dark = bool(theme) and theme.startswith("Dark")
+    lines = f"""
+QScrollArea {{ border: 3px solid {a['line']}; border-radius: 8px; }}
+QScrollBar::handle:vertical, QScrollBar::handle:horizontal {{ background: {a['line']}; }}
+QGroupBox::title {{ color: {a['line'] if dark else a['text']}; }}
+QTabBar::tab:selected {{ border-bottom: 3px solid {a['line']}; }}
+QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus, QLineEdit:focus {{ border: 1px solid {a['line']}; }}
+"""
+    if plain or dark:
+        return lines
+    return lines + f"""
+QTabBar::tab:selected {{ background: {a['soft']}; color: {a['text']}; }}
+QTabBar::tab:hover:!selected {{ background: {a['pale']}; }}
+QPushButton {{ background: {a['pale']}; border: 1px solid {a['soft']}; color: {a['text']}; }}
+QPushButton:hover {{ background: {a['soft']}; }}
+QPushButton:pressed, QPushButton:checked {{ background: {a['soft']}; border-color: {a['line']}; }}
+QPushButton:disabled {{ color: #A8A39B; background: #F1EEE9; }}
+QHeaderView::section {{ background: {a['pale']}; }}
+QTableView {{ selection-background-color: {a['soft']}; }}
+QListWidget::item:selected {{ background: {a['soft']}; }}
+QProgressBar::chunk {{ background: {a['line']}; }}
+QGroupBox {{ border: 1px solid {a['soft']}; }}
+QTabWidget::pane {{ border: 1px solid {a['soft']}; }}
+"""
 
 # soft "primary action" button (Run ...)
 RUN_BUTTON_STYLE = ("QPushButton{background:#CFEBD8;color:#1F5A37;border:1px solid #A8D6B8;border-radius:8px;"
@@ -651,7 +714,7 @@ RUN_BUTTON_STYLE = ("QPushButton{background:#CFEBD8;color:#1F5A37;border:1px sol
 def ui_stylesheet(name: str) -> str:
     t = UI_THEMES.get(name, UI_THEMES[DEFAULT_UI_THEME]) if name != "Plain (system)" else None
     if not t:
-        return ""
+        return "QScrollArea { border: 3px solid #7A8899; border-radius: 6px; }"
     return f"""
 QMainWindow, QDialog {{ background: {t['bg']}; }}
 QWidget {{ color: {t['text']}; }}
@@ -687,7 +750,12 @@ QToolButton:checked {{ background: {t['tab_sel']}; font-weight: 600; }}
 QMenuBar {{ background: {t['panel']}; }}
 QMenuBar::item:selected, QMenu::item:selected {{ background: {t['sel']}; color: {t['text']}; }}
 QStatusBar {{ background: {t['tab']}; }}
-QScrollArea {{ background: transparent; border: none; }}
+QScrollArea {{ background: transparent; border: 3px solid {t['tab_line']}; border-radius: 8px; }}
+QScrollArea > QWidget > QWidget {{ background: transparent; }}
+QScrollBar:vertical {{ width: 14px; background: {t['tab']}; border-left: 1px solid {t['btn_border']}; }}
+QScrollBar::handle:vertical {{ background: {t['tab_line']}; min-height: 30px; border-radius: 5px; margin: 2px; }}
+QScrollBar:horizontal {{ height: 14px; background: {t['tab']}; }}
+QScrollBar::handle:horizontal {{ background: {t['tab_line']}; min-width: 30px; border-radius: 5px; margin: 2px; }}
 """
 
 

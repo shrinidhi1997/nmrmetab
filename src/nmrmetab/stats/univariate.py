@@ -120,3 +120,61 @@ def time_course(table: pd.DataFrame, meta: pd.DataFrame, time_col: str, group_co
     df = meta[[time_col, group_col]].copy()
     df["value"] = table[feature].reindex(meta.index)
     return df.groupby([group_col, time_col])["value"].agg(["mean", "std", "count"]).reset_index()
+
+
+def power_analysis(table: pd.DataFrame, groups: pd.Series, group_a: str, group_b: str,
+                   alpha: float = 0.05, fdr: bool = True, sizes=(3, 4, 5, 6, 8, 10, 12, 15, 20, 25, 30, 40, 50),
+                   changed_only: bool = True) -> pd.DataFrame:
+    """Predicted average power vs. number of samples per group, from the effect
+    sizes (Cohen's d) seen in a pilot study (as MetaboAnalyst's power analysis).
+
+    ``changed_only``: average over the features that look changed in the pilot
+    (p < 0.05; all features if none) - the power to detect real changes, not
+    diluted by unchanged metabolites. With ``fdr`` the per-test alpha is shrunk
+    to alpha x the fraction of changed features (an FDR-like correction)."""
+    from scipy.stats import nct, norm, t as tdist
+    a = table[groups == group_a]
+    b = table[groups == group_b]
+    d = pd.Series([cohens_d(a[c].dropna(), b[c].dropna()) for c in table.columns], index=table.columns).abs()
+    pil = two_group(table, groups, group_a, group_b, "welch", "none")["p_value"].reindex(table.columns)
+    changed = pil < 0.05
+    if changed_only and changed.any():
+        d = d[changed]
+    d = d[np.isfinite(d)].to_numpy()
+    if d.size == 0:
+        raise ValueError("no feature has a finite effect size")
+    frac = float(changed.mean())
+    a_eff = alpha * max(frac, 1.0 / max(len(pil), 1)) if fdr else alpha
+    rows = []
+    for n in sizes:
+        df = 2 * n - 2
+        crit = tdist.ppf(1 - a_eff / 2, df)
+        ncp = d * np.sqrt(n / 2)
+        with np.errstate(all="ignore"):
+            pw = 1 - nct.cdf(crit, df, ncp) + nct.cdf(-crit, df, ncp)
+        approx = norm.cdf(ncp - crit) + norm.cdf(-ncp - crit)   # large n: normal approximation
+        pw = np.clip(np.where(np.isfinite(pw), pw, approx), 0, 1)
+        rows.append({"n_per_group": n, "mean_power": float(np.mean(pw)), "median_power": float(np.median(pw)),
+                     "alpha_per_test": a_eff, "n_features_used": int(d.size), "median_abs_d": float(np.median(d))})
+    return pd.DataFrame(rows)
+
+
+def correlation_network(table: pd.DataFrame, method: str = "spearman", threshold: float = 0.7,
+                        alpha: float = 0.05, max_features: int = 60) -> pd.DataFrame:
+    """Edges of a metabolite correlation network: feature pairs with
+    |r| >= ``threshold`` and FDR-adjusted p <= ``alpha`` (computed on the
+    ``max_features`` most variable features)."""
+    from scipy import stats as sst
+    cols = list(table.var().sort_values(ascending=False).index[:max_features])
+    T = table[cols]
+    n = T.shape[0]
+    r = T.corr(method=method).to_numpy()
+    iu = np.triu_indices(len(cols), 1)
+    rv = np.clip(r[iu], -0.999999, 0.999999)
+    tval = rv * np.sqrt(max(n - 2, 1) / (1 - rv ** 2))
+    p = 2 * sst.t.sf(np.abs(tval), max(n - 2, 1))
+    padj = p_adjust(p, "fdr_bh")
+    keep = (np.abs(rv) >= threshold) & (padj <= alpha)
+    return pd.DataFrame({"source": [cols[i] for i in iu[0][keep]], "target": [cols[j] for j in iu[1][keep]],
+                         "r": rv[keep], "p_adj": padj[keep]}).sort_values("r", key=np.abs, ascending=False,
+                                                                          ignore_index=True)

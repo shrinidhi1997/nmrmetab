@@ -91,8 +91,10 @@ class Compound:
         if self.inchi and "/" in self.inchi:
             layers = self.inchi.split("/")
             # keep connectivity, H and relative stereo (/t: diastereomers differ in NMR);
-            # drop /m and /s so that enantiomers (D/L) share a key
-            keep = [layers[1]] + [x for x in layers[2:] if x[:1] in ("c", "h", "t")]
+            # drop /m and /s so that enantiomers (D/L) share a key, and /t of a single centre so
+            # that a racemate / unspecified form (no /t) shares it too
+            keep = [layers[1]] + [x for x in layers[2:] if x[:1] in ("c", "h")
+                                  or x[:1] == "t" and x.count("-") + x.count("+") > 1]
             return "/".join(keep)
         return " ".join(self.name.lower().replace("_", " ").replace("-", " ").split())
 
@@ -145,8 +147,9 @@ class Library:
         if c.id in self._index:
             if not replace:
                 raise KeyError(f"duplicate id {c.id}")
-            self.compounds = [x for x in self.compounds if x.id != c.id]
-        self.compounds.append(c)
+            self.compounds[next(i for i, x in enumerate(self.compounds) if x.id == c.id)] = c   # same position
+        else:
+            self.compounds.append(c)
         self._index[c.id] = c
 
     def search(self, text: str) -> list[Compound]:
@@ -325,8 +328,10 @@ def load_all_libraries(include_user: bool = True, extra: list | None = None,
                        organisms: bool = True, include_unnamed: bool = False) -> Library:
     """Bundled BMRB library + every user library (+ ``extra`` files), with the
     organism annotations fetched earlier (cached KEGG data) applied."""
-    import copy
-    lib = Library([copy.deepcopy(c) for c in load_default_library()], dict(load_default_library().meta))
+    import pickle
+    base = load_default_library()
+    # independent copy of the cached bundled library (pickle round trip: ~3x faster than deepcopy)
+    lib = Library(pickle.loads(pickle.dumps(list(base), pickle.HIGHEST_PROTOCOL)), dict(base.meta))
     files = (user_library_files() if include_user else []) + [Path(e) for e in (extra or [])]
     for f in files:
         try:

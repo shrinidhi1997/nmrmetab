@@ -240,12 +240,40 @@ def cmd_stats(args):
         groups = meta[args.group_col].reindex(table.index).astype(str)
     table = table.select_dtypes("number")
     table = table.loc[groups.notna()]
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    # pre-treatment: QC drift / batch correction, filtering, imputation
+    qc = None
+    if meta is not None and args.qc_col in meta:
+        qc = meta[args.qc_col].reindex(table.index).astype(str).str.lower().isin(
+            [v.strip().lower() for v in args.qc_value.split(",")])
+        qc = qc if qc.sum() >= 2 else None
+    batch = meta[args.batch_col].reindex(table.index).astype(str) if (meta is not None and args.batch_col
+                                                                         and args.batch_col in meta) else None
+    if args.drift:
+        if qc is None:
+            raise SystemExit("--drift needs at least 2 QC samples (--qc-col / --qc-value)")
+        order = (pd.to_numeric(meta[args.order_col].reindex(table.index)) if args.order_col in meta
+                 else pd.Series(range(len(table)), index=table.index, dtype=float))
+        table, rep = st.drift_correct(table, order, qc, batch)
+        rep.to_csv(out / "qc_drift_rsd.csv")
+        print(f"QC drift correction: median QC RSD {rep['qc_rsd_before'].median():.1f} % -> "
+              f"{rep['qc_rsd_after'].median():.1f} %")
+    if args.batch_correct != "none" and batch is not None:
+        table = st.batch_correct(table, batch, args.batch_correct, reference_mask=qc)
+    table, frep = st.filter_features(table, args.max_missing, qc, args.max_qc_rsd if qc is not None else 1e12)
+    frep.to_csv(out / "feature_filter.csv")
+    table = st.impute(table, args.impute)
+    if args.impute == "none":
+        table = table.fillna(0.0)
+    if qc is not None:
+        st.qc_summary(table, qc).to_csv(out / "qc_summary.csv")
+        table, groups = table.loc[~qc.to_numpy()], groups.loc[~qc.to_numpy()]
+    table = table.loc[:, table.std() > 0]
     if args.normalize != "none":
         table = normalize(table, args.normalize)
     tt = transform(table, args.transform)
     X = scale(tt, args.scaling)
-    out = Path(args.out)
-    out.mkdir(parents=True, exist_ok=True)
     levels = sorted(groups.unique())
     a, b = (args.a or levels[0]), (args.b or (levels[1] if len(levels) > 1 else levels[0]))
     if len(levels) >= 2:
@@ -276,6 +304,38 @@ def cmd_stats(args):
             _save_fig(viz.splot(op), out / "splot.png")
             print(f"OPLS-DA ({b} vs {a}): R2Y={op.r2y:.3f} Q2={op.q2:.3f}")
     _save_fig(viz.heatmap(tt, groups, top=args.heatmap_top), out / "heatmap.png")
+    diag = st.pca_diagnostics(X, 2)
+    diag.to_csv(out / "pca_outliers.csv")
+    _save_fig(viz.influence_plot(diag, groups), out / "pca_outliers.png")
+    if args.factor2 and meta is not None and args.factor2 in meta:
+        design = pd.DataFrame({"group": groups, args.factor2: meta[args.factor2].reindex(X.index).astype(str)})
+        r = st.asca(X, design, n_permutations=args.permutations)
+        r.effects.to_csv(out / "asca_effects.csv", index=False)
+        for eff in r.scores:
+            safe = eff.replace(" ", "_")
+            _save_fig(viz.asca_plot(r, eff, groups), out / f"asca_{safe}.png")
+        print("ASCA:", "; ".join(f"{e} {s_:.1f} % p={p_:.3g}" for e, s_, p_ in
+                                 r.effects[["effect", "SSQ_percent", "p_value"]].itertuples(index=False)))
+    if args.network:
+        net = st.correlation_network(tt, threshold=args.network, alpha=args.alpha)
+        net.to_csv(out / "correlation_network.csv", index=False)
+        _save_fig(viz.correlation_network(net), out / "correlation_network.png")
+    if len(levels) >= 2:
+        pw = st.power_analysis(tt, groups, a, b, args.alpha)
+        pw.to_csv(out / "power_analysis.csv", index=False)
+        _save_fig(viz.power_curve(pw), out / "power_analysis.png")
+    if args.pathways and len(levels) >= 2:
+        from .stats.enrichment import enrichment_from_results
+        org = None if args.pathways.lower() in ("all", "any") else args.pathways
+        try:
+            for method in ("ora", "rank"):
+                pwy, mapping = enrichment_from_results(uni, org, args.alpha, "p_adj", args.fc if method == "ora" else 0,
+                                                       method=method)
+                pwy.to_csv(out / f"pathways_{method}.csv", index=False)
+                _save_fig(viz.enrichment_plot(pwy, title=f"KEGG pathways ({method})"), out / f"pathways_{method}.png")
+            mapping.to_csv(out / "kegg_mapping.csv", index=False)
+        except ValueError as exc:
+            print(f"pathway enrichment skipped: {exc}")
     print(f"PCA explained: {np.round(p.explained[:5] * 100, 1)} %  -> {out}")
     return 0
 
@@ -360,6 +420,10 @@ def cmd_library(args):
         out = user_library_dir() / "bmrb_library.json.gz"
         lib.save(out)
         print(f"{n} new entries; {len(lib)} compounds -> {out}")
+    elif args.lib_cmd == "fetch-gissmo":
+        from .library.online import install_gissmo
+        n, out = install_gissmo(args.cache, progress=_progress)
+        print(f"{n} compounds with exact spin systems -> {out}")
     elif args.lib_cmd == "import-hmdb":
         from .library.model import user_library_dir
         from .library.online import hmdb_names_from_library, import_hmdb_peaklists
@@ -432,14 +496,34 @@ def cmd_preset(args):
 def cmd_gcms(args):
     from . import gcms
     if args.action == "fetch":
-        for key in (args.source or "fiehnlib").split(","):
-            print(f"downloading {key} ...")
-            print(f"  -> {gcms.fetch_library(key.strip(), progress=_progress)}")
+        if (args.source or "") == "all":
+            for k, v in gcms.fetch_all(progress=_progress).items():
+                print(f"  {k}: {v}")
+        else:
+            for key in (args.source or "fiehnlib").split(","):
+                print(f"downloading {key} ...")
+                print(f"  -> {gcms.fetch_library(key.strip(), progress=_progress)}")
+        print("not downloadable by script (get them in a browser, then 'nmrmetab gcms import FILE.msp'):")
+        for v in gcms.MANUAL_SOURCES.values():
+            print(f"  - {v['label']}: {v['where']}")
         return 0
     if args.action == "import":
         for f in args.paths:
             print(gcms.import_hmdb_spectra(f) if args.hmdb else gcms.import_library(f))
         return 0
+    if args.action == "convert":
+        fmt = {"mzML": "mzML", "mzXML": "mzXML", "cdf": "netCDF (AIA)", "csv": "CSV (long)"}[args.to]
+        files = []
+        for p in args.paths:
+            files += [str(f) for f in gcms.find_gcms_files(p)]
+        if not files:
+            raise SystemExit("no runs given (.raw, .d, .wiff, .cdf, .mzML, .mzXML)")
+        done, failed = gcms.convert_runs(files, args.out, fmt, args.msconvert, args.centroid, progress=_progress)
+        for d in done:
+            print(f"  wrote {d}")
+        for p, e in failed:
+            print(f"  FAILED {p}: {e}")
+        return 1 if failed and not done else 0
     if args.action == "libraries":
         files = gcms.library.library_files()
         for f in files:
@@ -447,22 +531,47 @@ def cmd_gcms(args):
         if not files:
             print("no GC-MS libraries; run: nmrmetab gcms fetch --source fiehnlib")
         print("sources:", ", ".join(f"{k} ({v['label']})" for k, v in gcms.SOURCES.items()))
+        print("sample types:", "; ".join(gcms.GC_PANELS))
+        print("data types:", ", ".join(gcms.DATA_TYPES))
         return 0
     files = []
     for p in args.paths:
         files += [str(f) for f in gcms.find_gcms_files(p)]
     if not files:
-        raise SystemExit("no .cdf / .mzML / .mzXML files given")
+        raise SystemExit("no GC-MS runs given (.raw, .d, .wiff, .cdf, .mzML, .mzXML)")
     lib = gcms.load_gcms_libraries(extra=[args.library] if args.library else None)
     if not len(lib):
         print("warning: no spectral library - peaks will be unnamed (nmrmetab gcms fetch --source fiehnlib)")
     alk = pd.read_csv(args.alkanes) if args.alkanes else None
     gcfg = gcms.GCMSConfig(min_snr=args.snr, deconvolve=not args.no_deconvolution,
                            exclude_mz=[int(x) for x in args.exclude_mz.split(",")] if args.exclude_mz else [])
-    mcfg = gcms.MatchConfig(min_match=args.min_match, include_predicted=args.predicted)
-    res = gcms.analyse(files, lib, gcfg, mcfg, alkanes=alk, ri_system=args.ri_system,
+    mcfg = gcms.MatchConfig(min_match=args.min_match, include_predicted=args.predicted,
+                            min_library_ions=5 if args.strict else 0, mw_check=args.strict)
+    scope = gcms.LibraryScope(data_type=args.data_type, sample_type=args.sample_type, organism=args.organism,
+                              mode=args.scope_mode, extra_names=(args.istd,) if args.istd else ())
+    ccfg = None if args.contaminants == "off" else gcms.ContaminantConfig(
+        action=args.contaminants, recover=not args.no_recover,
+        user_names=tuple(x.strip() for x in (args.contaminant_names or "").split(",") if x.strip()),
+        blank_group=args.blank_group)
+    groups = None
+    if args.groups:
+        g = pd.read_csv(args.groups)
+        groups = pd.Series(g.iloc[:, 1].astype(str).values, index=g.iloc[:, 0].astype(str))
+    stds = pd.read_csv(args.standards) if args.standards else None
+    ref = None
+    if args.reference:
+        if str(args.reference).lower().endswith(".json"):
+            ref = gcms.Reference.load(args.reference)
+        else:
+            ref = gcms.Reference.from_fame37(gcms.detect_peaks(gcms.read_gcms(args.reference), gcfg))
+        print(f"reference: {len(ref)} authentic standards ({', '.join(e['lipid'] or e['name'] for e in ref.entries)})")
+        if args.save_reference:
+            print(f"  saved {ref.save(args.save_reference)}")
+    res = gcms.analyse(files, lib, gcfg, mcfg, reference=ref, alkanes=alk, ri_system=args.ri_system,
                        normalisation=args.normalise, internal_standard=args.istd, progress=_progress,
-                       identified_only=args.identified_only)
+                       identified_only=args.identified_only, scope=scope, contaminants=ccfg, groups=groups,
+                       alignment=args.align if not (stds is not None and args.align == "none") else "standards",
+                       standards=stds, gap_fill=not args.no_gap_fill, merge_derivatives=args.merge_derivatives)
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     for sid, df in res.identifications.items():
@@ -472,12 +581,16 @@ def cmd_gcms(args):
     if res.table is not None:
         res.table.to_csv(out / "area_table.csv")
         res.aligned.to_csv(out / "features.csv", index=False)
+    if res.contaminants is not None and len(res.contaminants):
+        res.contaminants.to_csv(out / "contaminants.csv", index=False)
     if args.plot:
         from . import viz
         first = next(iter(res.chromatograms.values()))
         idf = res.identifications[first.sample_id]
         _save_fig(viz.chromatogram(list(res.chromatograms.values())[:8], labels=idf[idf["confidence"] >= 0.5]),
                   out / "tic_labelled.png")
+        _save_fig(viz.stacked_chromatograms(list(res.chromatograms.values()), mode=args.stack, groups=groups),
+                  out / f"tic_stacked_{args.stack}.png")
     for n in res.notes:
         print("note:", n)
     print(f"results -> {out}")
@@ -485,8 +598,8 @@ def cmd_gcms(args):
 
 
 def cmd_gui(args):
-    from .gui.app import main as gui_main
-    return gui_main()
+    from .gui.launch import main as gui_main
+    return gui_main([sys.argv[0]])
 
 
 # ----------------------------------------------------------------- parser
@@ -580,6 +693,21 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--fc", type=float, default=1.0, help="|log2 FC| threshold")
     sp.add_argument("--alpha", type=float, default=0.05)
     sp.add_argument("--heatmap-top", type=int, default=50)
+    sp.add_argument("--impute", default="half-min", choices=["none", "half-min", "min", "median", "mean", "knn",
+                                                               "zero"], help="missing (and zero) value imputation")
+    sp.add_argument("--max-missing", type=float, default=0.5, help="drop features missing in more than this fraction")
+    sp.add_argument("--qc-col", default="group", help="metadata column marking pooled-QC samples")
+    sp.add_argument("--qc-value", default="QC", help="value(s) of --qc-col for QC samples (comma separated)")
+    sp.add_argument("--max-qc-rsd", type=float, default=30.0, help="drop features with QC RSD above this (%%)")
+    sp.add_argument("--drift", action="store_true", help="QC-based LOESS drift correction (needs QC samples)")
+    sp.add_argument("--order-col", default="order", help="injection order column (default: table order)")
+    sp.add_argument("--batch-col", default="batch", help="analytical batch column")
+    sp.add_argument("--batch-correct", default="none", choices=["none", "median", "mean"])
+    sp.add_argument("--factor2", help="second design factor (e.g. time) -> ASCA group x factor2")
+    sp.add_argument("--network", type=float, default=0.0, metavar="R",
+                    help="correlation network with |r| >= R (e.g. 0.7)")
+    sp.add_argument("--pathways", metavar="ORG",
+                    help="KEGG pathway enrichment for organism code (eco, hsa, sce ...; 'all' = all pathways)")
     sp.add_argument("--out", default="nmrmetab_stats")
     sp.set_defaults(func=cmd_stats)
 
@@ -607,6 +735,8 @@ def build_parser() -> argparse.ArgumentParser:
     ls.add_parser("panels", help="list sample-type panels")
     u = ls.add_parser("update-bmrb", help="download new BMRB metabolomics entries and rebuild")
     u.add_argument("--cache", help="BMRB cache folder (default ~/.nmrmetab/bmrb_cache)")
+    g = ls.add_parser("fetch-gissmo", help="download the GISSMO spin systems (exact multiplets of ~600 BMRB compounds)")
+    g.add_argument("--cache", help="folder for the downloaded files (default ~/.nmrmetab/gissmo_cache)")
     h = ls.add_parser("import-hmdb", help="import HMDB NMR peak lists (zip or folder downloaded from hmdb.ca)")
     h.add_argument("path")
     a = ls.add_parser("add-standard", help="add an in-house standard from a measured spectrum")
@@ -637,9 +767,14 @@ def build_parser() -> argparse.ArgumentParser:
     sp.set_defaults(func=cmd_preset)
 
     sp = sub.add_parser("gcms", help="GC-MS: analyse runs, fetch/import EI libraries")
-    sp.add_argument("action", choices=["analyse", "fetch", "import", "libraries"])
+    sp.add_argument("action", choices=["analyse", "fetch", "import", "libraries", "convert"])
+    sp.add_argument("--to", default="mzML", choices=["mzML", "mzXML", "cdf", "csv"],
+                    help="convert: output format (vendor raw needs ProteoWizard msconvert)")
+    sp.add_argument("--msconvert", help="path to msconvert.exe (default: found automatically)")
+    sp.add_argument("--centroid", action="store_true", help="convert: vendor peak picking")
     sp.add_argument("paths", nargs="*", help="runs (.cdf/.mzML/.mzXML) or folders; MSP/zip files for import")
-    sp.add_argument("--source", help="fetch: fiehnlib, mona-gcms, mona-volatile, mona-predicted, massbank")
+    sp.add_argument("--source", help="fetch: all, fiehnlib, mona-gcms, mona-volatile, mona-gc-hrms, "
+                                     "mona-predicted, massbank (comma separated)")
     sp.add_argument("--hmdb", action="store_true", help="import: files are HMDB GC-MS spectra (zip of XML)")
     sp.add_argument("--library", help="extra MSP library file")
     sp.add_argument("--alkanes", help="CSV carbon,rt_min (or rt_s) for retention indices")
@@ -653,19 +788,112 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--istd", default="ribitol", help="internal standard name for --normalise internal_standard")
     sp.add_argument("--identified-only", action="store_true")
     sp.add_argument("--plot", action="store_true")
+    sp.add_argument("--stack", default="offset", choices=["overlay", "offset", "ridge", "facet", "facet_grid"],
+                    help="R-style layout of the stacked TIC figure (with --plot)")
+    sp.add_argument("--data-type", default="any", choices=["any", "tms", "tbdms", "fame", "underivatised"],
+                    help="derivatisation of the samples (library scope)")
+    sp.add_argument("--sample-type", help="library scope by sample type, e.g. 'bacterial cells / extract'")
+    sp.add_argument("--organism", help="KEGG organism code for the library scope, e.g. eco")
+    sp.add_argument("--scope-mode", default="prefer", choices=["prefer", "restrict", "off"])
+    sp.add_argument("--contaminants", default="flag", choices=["flag", "remove", "off"],
+                    help="MSTFA artefacts, solvents, plasticisers, bleed, blank-run features")
+    sp.add_argument("--contaminant-names", help="extra contaminant names, comma separated")
+    sp.add_argument("--no-recover", action="store_true", help="do not search for peaks hidden under contaminants")
+    sp.add_argument("--groups", help="CSV sample,group (blank runs in group 'blank')")
+    sp.add_argument("--blank-group", default="blank")
+    sp.add_argument("--align", default="none", choices=["none", "alkanes", "fames", "standards"],
+                    help="retention-time alignment to markers present in every run")
+    sp.add_argument("--standards", help="CSV name,rt_min of retention standards (implies --align standards)")
+    sp.add_argument("--reference", help="authentic standards measured with the same GC method: a run of the 37-component "
+                    "FAME mix (mzML / netCDF) or a saved reference (.json)")
+    sp.add_argument("--save-reference", help="write the reference made from --reference RUN to this .json file")
+    sp.add_argument("--strict", action="store_true", help="drop sparse library spectra and apply the MW check")
+    sp.add_argument("--no-gap-fill", action="store_true", help="do not re-integrate missed features from raw data")
+    sp.add_argument("--merge-derivatives", action="store_true",
+                    help="sum derivative forms / isomers of one metabolite (e.g. glucose MeOX syn+anti)")
     sp.add_argument("--out", default="nmrmetab_gcms")
     sp.set_defaults(func=cmd_gcms)
+
+    sp = sub.add_parser("repo", help="search and download published data (MetaboLights, Zenodo)")
+    rs = sp.add_subparsers(dest="action", required=True)
+    q = rs.add_parser("search", help='MetaboLights studies, e.g. "Escherichia coli" "GC-MS"')
+    q.add_argument("words", nargs="+", help="all must match; quote phrases")
+    q.add_argument("--limit", type=int, default=25)
+    q = rs.add_parser("list", help="files, size and licence of a study")
+    q.add_argument("ref", help="MTBLS123 or zenodo:123")
+    q.add_argument("--match", nargs="*", help="file patterns, e.g. *.mzML")
+    q = rs.add_parser("get", help="download files (resumes; writes SOURCES.csv with licence and origin)")
+    q.add_argument("ref")
+    q.add_argument("--match", nargs="*", help="file patterns, e.g. *.mzML s_*.txt (default: everything)")
+    q.add_argument("--out", required=True)
+    q.add_argument("--max-gb", type=float, default=2.0, help="refuse larger downloads (default 2)")
+    sp.set_defaults(func=cmd_repo)
+
+    sp = sub.add_parser("errors", help="show the error log (what failed, on which file, where in the code)")
+    sp.add_argument("--last", type=int, default=20, help="number of errors (default 20)")
+    sp.add_argument("--full", action="store_true", help="with tracebacks")
+    sp.add_argument("--clear", action="store_true", help="delete the recorded errors")
+    sp.set_defaults(func=cmd_errors)
 
     sp = sub.add_parser("gui", help="start the desktop application")
     sp.set_defaults(func=cmd_gui)
     return p
 
 
+def cmd_repo(args):
+    from . import repository as R
+    if args.action == "search":
+        for d in R.search(" AND ".join(f'"{w}"' for w in args.words), args.limit):
+            print(f"{d['ref']:11s} {d['title'][:100]}  [{d['organism'][:50]}]")
+        return 0
+    ds = R.describe(args.ref)
+    files = ds.select(args.match)
+    size = sum(f.size for f in files)
+    print(f"{ds.ref}: {ds.title}\nlicence: {ds.licence}   {ds.url}\n{len(files)} of {len(ds.files)} files, {size / 1e6:,.1f} MB")
+    if args.action == "list":
+        for f in files[:200]:
+            print(f"  {f.size / 1e6:9.1f} MB  {f.name}")
+        return 0
+    if not files:
+        print("no file matches the patterns")
+        return 1
+    if size > args.max_gb * 1e9:
+        print(f"larger than --max-gb {args.max_gb}; choose files with --match or raise the limit")
+        return 1
+    res = R.download(ds, args.out, args.match, progress=lambda i, n, f: print(f"  [{i}/{n}] {f}"))
+    for n, e in res["failed"].items():
+        print(f"FAILED {n}: {e}")
+    print(f"{len(res['files'])} files in {args.out}; origin and licence in {R.MANIFEST}")
+    return 1 if res["failed"] else 0
+
+
+def cmd_errors(args):
+    from . import errorlog
+    if args.clear:
+        errorlog.clear()
+        print("error log cleared")
+        return 0
+    recs = errorlog.read_records(limit=args.last)
+    print(f"{errorlog.records_file()}: {len(recs)} shown (newest first)")
+    if args.full:
+        print(errorlog.report_text(recs))
+    else:
+        for r in recs:
+            print(f"{r['time']}  {r['level']:7s} {r['type']}: {r['message'].splitlines()[0][:150] if r['message'] else ''}\n"
+                  f"{'':21}during {r['operation'] or '-'}; file {r['item'] or '-'}\n{'':21}source {r['source'] or '-'}")
+    return 0
+
+
 def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
     logging.basicConfig(level=logging.INFO if args.verbose else logging.WARNING)
+    for h in logging.getLogger().handlers:          # the log file gets more detail than the screen
+        h.setLevel(logging.INFO if args.verbose else logging.WARNING)
     import warnings
     warnings.filterwarnings("ignore", category=RuntimeWarning)
+    from . import errorlog
+    errorlog.install("cli")
+    errorlog.set_activity("command: " + " ".join(str(a) for a in (argv if argv is not None else sys.argv[1:])[:2]))
     return int(args.func(args) or 0)
 
 

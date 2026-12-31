@@ -14,8 +14,16 @@ Layered design:
 * ``nmrmetab.gui``       optional PySide6 desktop application
 """
 
-__version__ = "0.5.1"
+__version__ = "0.6.2"
 
-from .core.spectrum import Spectrum1D, Spectrum2D  # noqa: F401
-from .core.dataset import Dataset  # noqa: F401
-from .core.io import read, find_experiments  # noqa: F401
+_LAZY = {"Spectrum1D": ".core.spectrum", "Spectrum2D": ".core.spectrum", "Dataset": ".core.dataset",
+         "read": ".core.io", "find_experiments": ".core.io"}
+__all__ = ["__version__", *_LAZY]
+
+
+def __getattr__(name):
+    # imported on first use, so ``import nmrmetab`` (and the GUI splash screen) stays fast
+    if name in _LAZY:
+        import importlib
+        return getattr(importlib.import_module(_LAZY[name], __name__), name)
+    raise AttributeError(f"module 'nmrmetab' has no attribute {name!r}")

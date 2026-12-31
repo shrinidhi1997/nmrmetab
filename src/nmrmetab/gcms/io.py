@@ -1,8 +1,10 @@
-"""GC-MS data reading/writing: ANDI/AIA netCDF (.cdf), mzML, mzXML, CSV.
+"""GC-MS data reading/writing: ANDI/AIA netCDF (.cdf), mzML, mzXML, CSV and
+Agilent ChemStation (DATA.MS in a .D folder).
 
-Vendor raw formats (Agilent .D, Thermo .raw, Shimadzu .qgd, Leco .peg) are
-proprietary: export them to netCDF/AIA from the instrument software or
-convert with ProteoWizard ``msconvert --mzML``.
+Vendor raw files (Thermo .raw, Agilent MassHunter / Bruker .d, Sciex .wiff ...)
+are converted on the fly through ProteoWizard msconvert (see
+:mod:`nmrmetab.gcms.convert`; cached in ``~/.nmrmetab/converted``). Shimadzu
+.qgd runs must be exported as AIA/netCDF first.
 """
 from __future__ import annotations
 
@@ -26,18 +28,183 @@ class Chromatogram:
     sample_id: str = "sample"
     params: dict = field(default_factory=dict)
     history: list = field(default_factory=list)
-    _matrix: tuple | None = None
+    _matrix: tuple | None = field(default=None, repr=False)
+    _flat: tuple | None = field(default=None, repr=False, compare=False)
+    _columns: tuple | None = field(default=None, repr=False, compare=False)
+
+    def __getstate__(self):          # caches are rebuilt on demand, never pickled
+        d = {**self.__dict__, "_matrix": None, "_flat": None, "_prep": None, "_columns": None}
+        if self.params.get("_disk"):
+            d["mz"] = d["intensity"] = None        # the data stay in their file
+        return d
+
+    def __setstate__(self, d):
+        self.__dict__.update(d)
+        if self.params.get("_disk") and self.mz is None:
+            self._map()
+
+    def _map(self):
+        """Attach the data file: Windows reads the parts that are used and can drop them
+        again, so many open runs do not fill the memory."""
+        a = np.load(self.params["_disk"], mmap_mode="r")
+        n = np.load(str(self.params["_disk"])[:-4] + "_n.npy")
+        flat, ptr = np.asarray(a), np.r_[0, np.cumsum(n)]
+        self.mz = [flat[0, i:j] for i, j in zip(ptr[:-1], ptr[1:])]
+        self.intensity = [flat[1, i:j] for i, j in zip(ptr[:-1], ptr[1:])]
+
+    def to_disk(self, folder) -> "Chromatogram":
+        """Light copy whose data points live in a file in ``folder``."""
+        import os
+        import uuid
+        c = self.light()
+        n = np.array([len(m) for m in c.mz], np.int64)
+        path = os.path.join(str(folder), uuid.uuid4().hex + ".npy")
+        a = np.empty((2, int(n.sum())), np.float32)
+        if a.size:
+            np.concatenate(c.mz, out=a[0]); np.concatenate(c.intensity, out=a[1])
+        np.save(path, a)
+        np.save(path[:-4] + "_n.npy", n)
+        d = Chromatogram(c.rt, [], [], c.sample_id, {**c.params, "_disk": path}, list(c.history))
+        d._map()
+        return d
+
+    def flat(self):
+        """(m/z of all points, intensities, points per scan), cached."""
+        if self._flat is None or self._flat[3] != id(self.mz):
+            n = np.array([len(m) for m in self.mz], np.int64)
+            mz = np.concatenate(self.mz) if n.sum() else np.zeros(0, np.float32)
+            it = np.concatenate(self.intensity) if n.sum() else np.zeros(0, np.float32)
+            self._flat = (mz, it, n, id(self.mz))
+        return self._flat[:3]
+
+    def _per_scan_sum(self, w, n) -> np.ndarray:
+        out = np.zeros(n.size)
+        ne = n > 0
+        if ne.any():
+            out[ne] = np.add.reduceat(np.asarray(w, np.float64), (np.cumsum(n) - n)[ne])
+        return out
 
     @property
     def n_scans(self) -> int:
         return len(self.rt)
 
+    def compact(self) -> "Chromatogram":
+        """Store all scans in two contiguous float32 buffers (the per-scan arrays
+        become views): about half the memory of float64 arrays and far fewer
+        Python objects - matters for 20,000-scan runs and many runs at once."""
+        if self.params.get("_compact"):
+            return self
+        n = [len(m) for m in self.mz]
+        if n:
+            off = np.cumsum(n)[:-1]
+            mzb = np.concatenate([np.asarray(m, np.float32) for m in self.mz]) if sum(n) else np.zeros(0, np.float32)
+            itb = np.concatenate([np.asarray(y, np.float32) for y in self.intensity]) if sum(n) else np.zeros(0, np.float32)
+            self.mz = np.split(mzb, off)
+            self.intensity = np.split(itb, off)
+        self.rt = np.asarray(self.rt, float)
+        self.params["_compact"] = True
+        return self
+
+    def light(self) -> "Chromatogram":
+        """Unit-mass (nominal) copy without the cached ion matrix: enough for
+        display, XIC and gap filling after peak detection, at a fraction of the
+        memory of a full-resolution run (important when many runs are open)."""
+        if self.params.get("_light"):
+            return self
+        mzs, its = [], []
+        for m, y in zip(self.mz, self.intensity):
+            if not len(m):
+                mzs.append(np.zeros(0, np.float32)); its.append(np.zeros(0, np.float32))
+                continue
+            k = np.floor(np.asarray(m, float) + 0.3).astype(np.int32)
+            u, inv = np.unique(k, return_inverse=True)
+            s = np.zeros(u.size, np.float32)
+            np.add.at(s, inv, np.asarray(y, np.float32))
+            keep = s > 0
+            mzs.append(u[keep].astype(np.float32)); its.append(s[keep])
+        c = Chromatogram(np.asarray(self.rt, float), mzs, its, self.sample_id, dict(self.params), list(self.history))
+        c.params["_light"] = True
+        c.params.pop("_compact", None)
+        return c.compact()
+
+    def buffers(self):
+        """(m/z buffer, intensity buffer, scan start offsets) of a compacted run."""
+        self.compact()
+        n = np.array([len(m) for m in self.mz], int)
+        starts = np.concatenate([[0], np.cumsum(n)[:-1]]) if n.size else np.zeros(0, int)
+        if n.size and n.sum():
+            return (np.concatenate(self.mz), np.concatenate(self.intensity), starts, n)
+        return np.zeros(0, np.float32), np.zeros(0, np.float32), starts, n
+
+    def bpc(self) -> np.ndarray:
+        """Base peak chromatogram (largest intensity of every scan)."""
+        return np.array([float(np.max(y)) if len(y) else 0.0 for y in self.intensity])
+
+    def base_peak_mz(self) -> np.ndarray:
+        return np.array([float(m[int(np.argmax(y))]) if len(y) else np.nan for m, y in zip(self.mz, self.intensity)])
+
+    def xic(self, mzs, tol: float = 0.5) -> np.ndarray:
+        """Extracted ion chromatogram summed over several m/z values (each +- tol)."""
+        out = np.zeros(self.n_scans)
+        for mz in np.atleast_1d(mzs):
+            out += self.eic(float(mz), tol)
+        return out
+
+    def mz_range_tic(self, lo: float | None = None, hi: float | None = None, exclude_mz=None) -> np.ndarray:
+        """TIC restricted to lo <= m/z <= hi, optionally without some nominal masses."""
+        ex = np.asarray(sorted({int(x) for x in exclude_mz}), int) if exclude_mz else None
+        lo = -np.inf if lo is None else lo
+        hi = np.inf if hi is None else hi
+        out = np.zeros(self.n_scans)
+        for i, (m, y) in enumerate(zip(self.mz, self.intensity)):
+            if not len(m):
+                continue
+            m = np.asarray(m)
+            k = (m >= lo) & (m <= hi)
+            if ex is not None:
+                k &= ~np.isin(np.floor(m + 0.3).astype(int), ex)
+            out[i] = float(np.sum(np.asarray(y)[k]))
+        return out
+
+    def average_spectrum(self, i0: int, i1: int, background: tuple | None = None, decimals: int = 1):
+        """Spectrum averaged over scans i0..i1 (inclusive), optionally minus the
+        average over ``background`` = (j0, j1); m/z merged at ``decimals``."""
+        def avg(a, b):
+            a, b = max(0, int(a)), min(self.n_scans - 1, int(b))
+            if b < a:
+                a, b = b, a
+            ms = [np.asarray(self.mz[k], float) for k in range(a, b + 1)]
+            ys = [np.asarray(self.intensity[k], float) for k in range(a, b + 1)]
+            if not ms or not sum(len(m) for m in ms):
+                return {}
+            m = np.round(np.concatenate(ms), decimals)
+            y = np.concatenate(ys)
+            u, inv = np.unique(m, return_inverse=True)
+            s = np.zeros(u.size)
+            np.add.at(s, inv, y)
+            return dict(zip(u, s / (b - a + 1)))
+        d = avg(i0, i1)
+        if background is not None:
+            bg = avg(*background)
+            d = {k: v - bg.get(k, 0.0) for k, v in d.items()}
+        if not d:
+            return np.zeros(0), np.zeros(0)
+        m = np.array(sorted(d))
+        y = np.array([d[k] for k in m])
+        keep = y > 0
+        return m[keep], y[keep]
+
     @property
     def rt_min(self) -> np.ndarray:
         return np.asarray(self.rt) / 60.0
 
-    def tic(self) -> np.ndarray:
-        return np.array([float(np.sum(i)) for i in self.intensity])
+    def tic(self, exclude_mz=None) -> np.ndarray:
+        """Total ion current; ``exclude_mz``: nominal masses left out (e.g. 40, 44, bleed ions)."""
+        mz, it, n = self.flat()
+        if not exclude_mz:
+            return self._per_scan_sum(it, n)
+        ex = np.asarray(sorted({int(x) for x in exclude_mz}), int)
+        return self._per_scan_sum(np.where(np.isin(np.floor(mz + 0.3).astype(int), ex), 0, it), n)
 
     def nominal_matrix(self, mz_min: int | None = None, mz_max: int | None = None):
         """(masses, M) with M[scan, k] = summed intensity at nominal mass masses[k]
@@ -48,20 +215,41 @@ class Chromatogram:
         lo = int(mz_min if mz_min is not None else (np.floor(allmz.min() + 0.3) if allmz.size else 1))
         hi = int(mz_max if mz_max is not None else (np.floor(allmz.max() + 0.7) if allmz.size else 2))
         masses = np.arange(lo, hi + 1)
-        M = np.zeros((self.n_scans, masses.size))
-        for i, (m, y) in enumerate(zip(self.mz, self.intensity)):
-            if len(m) == 0:
-                continue
-            k = np.floor(np.asarray(m, float) + 0.3).astype(int) - lo
-            ok = (k >= 0) & (k < masses.size)
-            np.add.at(M[i], k[ok], np.asarray(y, float)[ok])
+        M = np.zeros((self.n_scans, masses.size), np.float32)   # float32: half the memory
+        n = np.array([len(m) for m in self.mz], np.int64)
+        if allmz.size:               # in blocks of scans: vectorised, small temporary arrays
+            ints = np.concatenate([np.asarray(y, float) for y in self.intensity if len(y)])
+            ends = np.cumsum(n)
+            for a in range(0, self.n_scans, 2000):
+                b = min(a + 2000, self.n_scans)
+                s0, s1 = int(ends[a] - n[a]), int(ends[b - 1])
+                k = np.floor(allmz[s0:s1] + 0.3).astype(np.int64) - lo
+                ok = (k >= 0) & (k < masses.size)
+                cell = np.repeat(np.arange(b - a), n[a:b])[ok] * masses.size + k[ok]
+                M[a:b] = np.bincount(cell, weights=ints[s0:s1][ok],
+                                     minlength=(b - a) * masses.size).reshape(b - a, masses.size)
         if mz_min is None and mz_max is None:
             self._matrix = (masses, M)
         return masses, M
 
     def eic(self, mz: float, tol: float = 0.5) -> np.ndarray:
-        return np.array([float(np.sum(np.asarray(y)[np.abs(np.asarray(m) - mz) <= tol])) if len(m) else 0.0
-                         for m, y in zip(self.mz, self.intensity)])
+        if self.params.get("_light"):         # unit masses: look the columns up instead of scanning all points
+            if self._columns is None or self._columns[1] != id(self.mz):
+                from scipy import sparse
+                m, it, n = self.flat()
+                k = np.asarray(m, np.int64)
+                ptr = np.r_[0, np.cumsum(n)]
+                shape = (n.size, int(k.max(initial=0)) + 1)
+                self._columns = (sparse.csr_matrix((np.asarray(it, np.float32), k, ptr), shape=shape).tocsc(), id(self.mz))
+                self._flat = None
+            C = self._columns[0]
+            a, b = max(0, int(np.ceil(mz - tol))), min(C.shape[1], int(np.floor(mz + tol)) + 1)
+            out = np.zeros(C.shape[0])
+            s, e = (C.indptr[a], C.indptr[b]) if b > a else (0, 0)
+            np.add.at(out, C.indices[s:e], C.data[s:e])
+            return out
+        m, it, n = self.flat()
+        return self._per_scan_sum(np.where(np.abs(m - mz) <= tol, it, 0), n)
 
     def spectrum_at(self, scan: int):
         return np.asarray(self.mz[scan], float), np.asarray(self.intensity[scan], float)
@@ -70,6 +258,17 @@ class Chromatogram:
 # --------------------------------------------------------------------- readers
 def read_gcms(path, sample_id: str | None = None) -> Chromatogram:
     p = Path(path)
+    from .convert import is_chemstation, is_vendor, to_open_format
+    if is_chemstation(p):
+        c = read_chemstation(p / "DATA.MS")
+        c.sample_id = sample_id or p.stem
+        c.params["path"] = str(p)
+        return c.compact()
+    if is_vendor(p):
+        src = p
+        c = read_gcms(to_open_format(p), sample_id=sample_id or p.stem)
+        c.params["raw_path"] = str(src)
+        return c
     if p.is_dir():  # e.g. Agilent .D folder: look for an exported CDF/mzML inside
         cands = [f for f in p.rglob("*") if f.suffix.lower() in (".cdf", ".mzml", ".mzxml")]
         if not cands:
@@ -90,7 +289,43 @@ def read_gcms(path, sample_id: str | None = None) -> Chromatogram:
         raise ValueError(f"unsupported GC-MS format: {p.suffix} (use .cdf, .mzML, .mzXML or .csv)")
     c.sample_id = sid
     c.params.setdefault("path", str(p))
-    return c
+    return c.compact()
+
+
+def read_chemstation(path) -> Chromatogram:
+    """Agilent ChemStation ``DATA.MS`` (GC-MSD).
+
+    Big-endian file: the header holds the number of scans, the position of the first scan and
+    of an index with position, time (ms) and total ion current of every scan. A scan holds pairs of
+    m/z x 20 and an intensity packed as 14-bit mantissa and 2-bit exponent (base 8). The sums of
+    the decoded scans are compared with the stored total ion current, so a file of another layout is
+    refused instead of being read wrongly (single scans may deviate: clipped signals)."""
+    b = Path(path).read_bytes()
+    bad = ValueError(f"{Path(path).parent.name}/{Path(path).name}: not a readable ChemStation GC-MS file - export "
+                     "the run as AIA/netCDF (File > Export > AIA) and open the .cdf file")
+    if len(b) < 0x200 or b[:4] != b"\x012\x00\x00":
+        raise bad
+    n = int.from_bytes(b[0x116:0x11A], "big")
+    index = int.from_bytes(b[0x104:0x108], "big") * 2 - 2
+    if not n or index <= 0 or index + 12 * n > len(b):
+        raise bad
+    table = np.frombuffer(b, ">u4", 3 * n, index).reshape(n, 3).astype(np.int64)
+    words = np.frombuffer(b, ">u2", len(b) // 2)
+    mzs, its, off = [], [], 0
+    for pos, ms, tic in table:
+        w = pos - 1                              # positions count 16-bit words from 1
+        if w < 0 or w + 9 > words.size or w + 9 + 2 * int(words[w + 6]) > words.size:
+            raise bad
+        a = words[w + 9:w + 9 + 2 * int(words[w + 6])]
+        mz, packed = a[::2] / 20.0, a[1::2]
+        y = (packed & 0x3FFF) * 8.0 ** (packed >> 14)
+        off += abs(float(y.sum()) - tic) > 0.02 * tic + 50
+        o = np.argsort(mz, kind="stable")
+        mzs.append(mz[o])
+        its.append(y[o])
+    if off > 0.05 * n:
+        raise bad
+    return Chromatogram(table[:, 1] / 1000.0, mzs, its, params={"format": "Agilent ChemStation", "path": str(path)})
 
 
 def read_andi(path) -> Chromatogram:
@@ -144,8 +379,89 @@ def _decode(text: str, bits: int, compressed: bool, big_endian=False) -> np.ndar
     return np.frombuffer(raw, dt).astype(float)
 
 
+_CV_RE = re.compile(rb"<cvParam\b[^>]*>")
+_ACC_RE = re.compile(rb'accession="([^"]+)"')
+_VAL_RE = re.compile(rb'value="([^"]*)"')
+_UNIT_RE = re.compile(rb'unit(?:Name|Accession)="([^"]*)"')
+
+
+def _read_mzml_fast(path) -> Chromatogram | None:
+    """Fast mzML reader: plain byte searches over a memory-mapped file (no XML
+    tree), float32 arrays. Returns None for unusual files (numpress, no MS1),
+    which then go through the full XML parser."""
+    import mmap
+    rts, mzs, its = [], [], []
+    with open(path, "rb") as fh, mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as data:
+        pos = 0
+        find = data.find
+        while True:
+            a = find(b"<spectrum ", pos)
+            if a < 0:
+                break
+            b = find(b"</spectrum>", a)
+            if b < 0:
+                break
+            pos = b + 11
+            block = data[a:b]
+            k = block.find(b"<binaryDataArrayList")
+            head = block[:k] if k >= 0 else block
+            level, rt = 1, None
+            for cv in _CV_RE.findall(head):
+                if b"MS:1000511" in cv:
+                    v = _VAL_RE.search(cv)
+                    level = int(float(v.group(1))) if v and v.group(1) else 1
+                elif b"MS:1000016" in cv:
+                    rt = float(_VAL_RE.search(cv).group(1))
+                    u = _UNIT_RE.search(cv)
+                    u = (u.group(1) if u else b"").lower()
+                    if b"min" in u or u == b"uo:0000031":
+                        rt *= 60.0
+            if level != 1 or rt is None or k < 0:
+                continue
+            arrays = {}
+            q = k
+            while True:
+                s0 = block.find(b"<binaryDataArray ", q)
+                if s0 < 0:
+                    s0 = block.find(b"<binaryDataArray>", q)
+                if s0 < 0:
+                    break
+                s1 = block.find(b"</binaryDataArray>", s0)
+                if s1 < 0:
+                    break
+                q = s1 + 18
+                bda = block[s0:s1]
+                if b"MS:1002312" in bda or b"MS:1002313" in bda or b"MS:1002314" in bda:
+                    return None                     # numpress: full parser
+                kind = "mz" if b"MS:1000514" in bda else ("int" if b"MS:1000515" in bda else None)
+                if kind is None:
+                    continue
+                t0 = bda.find(b"<binary>")
+                t1 = bda.find(b"</binary>", t0)
+                raw = base64.b64decode(bda[t0 + 8:t1]) if (t0 >= 0 and t1 > t0) else b""
+                if raw and b"MS:1000574" in bda:
+                    raw = zlib.decompress(raw)
+                dt = np.dtype("<f4" if b"MS:1000521" in bda else "<f8")
+                arrays[kind] = np.frombuffer(raw, dt).astype(np.float32)
+            if "mz" not in arrays:
+                continue
+            rts.append(rt)
+            mzs.append(arrays["mz"])
+            its.append(arrays["int"] if "int" in arrays else np.zeros_like(arrays["mz"]))
+    if not rts:
+        return None
+    o = np.argsort(rts, kind="stable")
+    return Chromatogram(np.asarray(rts)[o], [mzs[i] for i in o], [its[i] for i in o], params={"format": "mzml"})
+
+
 def read_mzml(path) -> Chromatogram:
     """mzML (PSI): MS1 spectra only; scan start time in minutes or seconds."""
+    try:
+        c = _read_mzml_fast(path)
+        if c is not None:
+            return c
+    except (ValueError, OSError, AttributeError):
+        pass
     import xml.etree.ElementTree as ET
     rts, mzs, its = [], [], []
     for _, el in ET.iterparse(str(path), events=("end",)):
@@ -237,9 +553,28 @@ def read_csv_long(path) -> Chromatogram:
 
 
 def find_gcms_files(root) -> list[Path]:
+    """Runs under ``root``: open formats (.cdf/.mzML/.mzXML) and vendor raw
+    files/folders (.raw, .d, .wiff). A vendor run that already has an exported
+    open-format copy next to it (same name) is listed once (the open copy)."""
+    from .convert import VENDOR_DIR_EXT, VENDOR_FILE_EXT
     root = Path(root)
-    if root.is_file():
+    if root.is_file() or root.suffix.lower() in VENDOR_DIR_EXT:
         return [root]
-    out = [p for p in root.rglob("*") if p.is_file() and p.suffix.lower() in (".cdf", ".mzml", ".mzxml")]
-    return sorted(out)
+    out = []
+
+    def walk(d: Path):
+        for p in sorted(d.iterdir()):
+            ext = p.suffix.lower()
+            if p.is_dir():
+                if ext in VENDOR_DIR_EXT:
+                    inner = [f for f in p.iterdir() if f.suffix.lower() in (".cdf", ".mzml", ".mzxml")]
+                    out.append(inner[0] if inner else p)
+                elif not p.name.startswith("."):
+                    walk(p)
+            elif ext in (".cdf", ".mzml", ".mzxml") or (ext in VENDOR_FILE_EXT and ext != ".qgd"):
+                out.append(p)
+    walk(root)
+    opened = {(p.parent, p.stem.lower()) for p in out if p.suffix.lower() in (".cdf", ".mzml", ".mzxml")}
+    return [p for p in out if p.suffix.lower() in (".cdf", ".mzml", ".mzxml")
+            or (p.parent, p.stem.lower()) not in opened]
 

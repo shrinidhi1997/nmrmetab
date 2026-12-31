@@ -10,7 +10,7 @@ from ..core.alignment import ALIGN_METHODS, align
 from ..core.binning import BIN_METHODS, bin_spectra
 from ..core.dataset import Dataset
 from ..core.normalization import NORM_METHODS, normalize
-from .common import (GROUP_COLORS, LineEditRegions, PandasModel, SpectrumPlot, button, check, combo,
+from .common import (GROUP_COLORS, LineEditRegions, MplCanvas, PandasModel, SpectrumPlot, button, check, combo,
                      dspin, error_box, group, ispin, label, make_table, run_async, save_table)
 
 
@@ -40,6 +40,12 @@ class DatasetTab(QWidget):
         self.bin_res = dspin(0.005, 0.0005, 0.1, 0.001, 4, "minimum bucket size (intelligent)", " ppm")
         self.custom_bins = LineEditRegions([], "custom bucket regions")
         self.plot = SpectrumPlot()
+        from .. import viz as _viz
+        self.r_mode = combo(list(_viz.STACK_MODES), "ridge", "R/ggplot2-style layout of the spectra")
+        self.r_norm = check("normalise each spectrum", True)
+        self.r_region = LineEditRegions([(0.5, 9.5)], "ppm range of the figure")
+        self.r_canvas = MplCanvas(size=(9, 6))
+        self.r_canvas.publish_as = "NMR"
         self.model = PandasModel()
         self.table = make_table(self.model)
         self.bins_model = PandasModel()
@@ -71,6 +77,14 @@ class DatasetTab(QWidget):
         tabs.addTab(self.plot, "Spectra")
         tabs.addTab(self.table, "Feature table")
         tabs.addTab(make_table(self.bins_model), "Buckets")
+        rw = QWidget(); rv = QVBoxLayout(rw)
+        rh = QHBoxLayout()
+        for w_ in (label("layout"), self.r_mode, label("ppm"), self.r_region, self.r_norm,
+                   button("Draw", self.draw_r), button("Save figure...", lambda: self.r_canvas.save(self))):
+            rh.addWidget(w_)
+        rh.addStretch(1)
+        rv.addLayout(rh); rv.addWidget(self.r_canvas, 1)
+        tabs.addTab(rw, "Stacked figure (R style)")
         right = QWidget(); rl = QVBoxLayout(right); rl.addWidget(tabs, 1); rl.addWidget(self.summary)
         sp = QSplitter(); sp.addWidget(scroll); sp.addWidget(right); sp.setStretchFactor(1, 1)
         QHBoxLayout(self).addWidget(sp)
@@ -123,6 +137,20 @@ class DatasetTab(QWidget):
                 name = sid
             self.plot.plot_curve(x, y + off, c, name, 0.8)
         self.plot.setYRange(-0.05 * ymax, ymax * (1 + (len(curves) * self.offset.value() if stack else 0.1)))
+
+    def draw_r(self):
+        from .. import viz
+        ds = self.state.dataset if self.show_dataset.isChecked() else None
+        items = ds if ds is not None else list(self.state.processed.values())
+        if items is None or (not hasattr(items, "X") and not items):
+            error_box(self, "Process some spectra first.")
+            return
+        regs = self.r_region.regions()
+        meta, key = self.state.meta(), self.color_by.currentText()
+        groups = meta[key].astype(str) if key != "sample" and not meta.empty and key in meta else None
+        self.r_canvas.draw_with(viz.stacked_spectra, items, mode=self.r_mode.currentText(),
+                                region=regs[0] if regs else None, groups=groups,
+                                normalize=self.r_norm.isChecked())
 
     def add_view_excl(self):
         lo, hi = self.plot.view_range_ppm()

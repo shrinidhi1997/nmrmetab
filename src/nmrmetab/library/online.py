@@ -17,9 +17,11 @@ user agent; no user data are sent.
 from __future__ import annotations
 
 import json
+import logging
 import re
 import time
 import urllib.request
+import xml.etree.ElementTree as ET
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -28,7 +30,8 @@ import numpy as np
 
 from .model import Cluster, Compound, Library, multiplet_from_lines, user_library_dir
 
-UA = {"User-Agent": "nmrmetab (NMR metabolomics library builder)"}
+UA = {"User-Agent": "python-urllib"}
+log = logging.getLogger("nmrmetab")
 
 ORGANISMS = {
     "eco": "Escherichia coli K-12 MG1655",
@@ -369,3 +372,141 @@ def hmdb_names_from_library(lib: Library) -> dict:
                     h = "HMDB00" + h[4:]
                 out[h] = c.name
     return out
+
+
+# --------------------------------------------------------------- GISSMO (spin systems fitted to BMRB spectra)
+GISSMO = "https://gissmo.bmrb.io"
+
+
+def parse_gissmo(xml: str, peaks: str, base: Library | None = None, field: float = 600.0, sim: str = "") -> Compound:
+    """One GISSMO entry -> compound with the exact line pattern at ``field`` MHz.
+
+    ``xml``: ``spin_simulation.xml`` (fitted shifts of every proton); ``peaks``: CSV ppm,amplitude
+    of the simulated lines. Lines are grouped by gaps; the proton number of a group is the
+    number of spins whose shift lies in it, so no integral has to be estimated."""
+    if "<!DOCTYPE" in xml or "<!ENTITY" in xml:
+        raise ValueError("unexpected XML content")
+    root = ET.fromstring(xml)
+    eid = (root.findtext("ID") or "").strip()
+    # large systems are stored twice: as split matrices and as one "merged" matrix with all spins
+    mats = list(root.iter("coupling_matrix"))
+    merged = [m for m in mats if (m.findtext("label") or "").strip().lower() == "merged"]
+    shifts = np.array([float(c.get("ppm")) for m in (merged[:1] or mats) for c in m.iter("cs")])
+    xy = np.array(_numeric_rows(peaks), float)
+    if not shifts.size or xy.ndim != 2 or xy.shape[1] < 2:
+        raise ValueError(f"no spin system or lines in {eid}")
+    xy = xy[np.argsort(xy[:, 0]), :2]
+    xy = xy[xy[:, 1] >= 0.01 * xy[:, 1].max()]
+    clusters = []
+    for g in np.split(np.arange(len(xy)), np.flatnonzero(np.diff(xy[:, 0]) * field > 17) + 1):
+        lo, hi = xy[g[0], 0] - 8.5 / field, xy[g[-1], 0] + 8.5 / field
+        n = int(((shifts >= lo) & (shifts <= hi)).sum())
+        if not n:
+            continue
+        x, h = xy[g, 0], xy[g, 1]
+        c = float(np.average(x, weights=h))
+        lines = [[round((a - c) * field, 3), round(float(b / h.sum()), 4)] for a, b in zip(x[::-1], h[::-1])]
+        clusters.append(Cluster(ppm=round(c, 4), nH=float(n), lines=lines, mult=multiplet_from_lines(lines)))
+    old = next((c for c in base or [] if c.id == eid), None)
+    keep = {} if old is None else {k: getattr(old, k) for k in (
+        "formula", "mw", "smiles", "kegg", "pubchem", "chebi", "hmdb", "ecoli", "ph", "c13", "hsqc_exp", "solvent",
+        "organisms")}
+    for c in clusters:                    # 13C shift, tolerance and pH sensitivity of the nearest BMRB multiplet
+        near = min(old.clusters if old else [], key=lambda o: abs(o.ppm - c.ppm), default=None)
+        if near is not None and abs(near.ppm - c.ppm) < 0.03:
+            c.c_ppm, c.ch_type, c.tol, c.ph_sensitive, c.atoms = (near.c_ppm, near.ch_type, near.tol,
+                                                                  near.ph_sensitive, list(near.atoms))
+    return Compound(id=eid + (f"/{sim}" if sim not in ("", "simulation_1") else ""),
+                    name=old.name if old else (root.findtext("name") or eid).strip(), clusters=clusters[::-1],
+                    inchi=(old.inchi if old else "") or (root.findtext("InChI") or "").strip(), field_mhz=field, source="GISSMO", tags=["spin-system"],
+                    **keep)
+
+
+def slim_gissmo(xml: str) -> str:
+    """Spin systems without the embedded simulated spectra (several MB per entry)."""
+    if "<!DOCTYPE" in xml or "<!ENTITY" in xml:
+        raise ValueError("unexpected XML content")
+    root = ET.fromstring(xml)
+    for m in root.iter("coupling_matrix"):
+        for e in list(m):
+            if len(ET.tostring(e)) > 200_000:
+                m.remove(e)
+    return ET.tostring(root, encoding="unicode")
+
+
+def fetch_gissmo(cache_dir, field: int = 600, workers: int = 3, progress=None, limit: int | None = None) -> int:
+    """Download spin systems and line lists of the BMRB metabolites in GISSMO; returns the number of files present."""
+    cache = Path(cache_dir)
+    cache.mkdir(parents=True, exist_ok=True)
+    ids = sorted(set(re.findall(r"/entry/(bmse\d+)/(simulation_\d+)\"", _get(f"{GISSMO}/library"))))[:limit]
+
+    def one(t):
+        for path, ext in (("spin_simulation.xml", "xml"), (f"peaks/{int(field)}", f"{int(field)}.csv")):
+            out = cache / f"{t[0]}_{t[1]}.{ext}"
+            if out.exists():
+                continue
+            x = _get(f"{GISSMO}/entry/{t[0]}/{t[1]}/{path}")
+            if ext == "xml":
+                x = slim_gissmo(x)
+            else:
+                x = "ppm,amplitude\n" + "\n".join(
+                    ",".join(m) for m in re.findall(r"<td>([-\d.]+)</td>\s*<td>([-\d.e]+)</td>", x))
+            out.write_text(x, encoding="utf8")
+
+    with ThreadPoolExecutor(workers) as ex:
+        for i, f in enumerate([ex.submit(one, t) for t in ids]):
+            try:
+                f.result()
+            except Exception as exc:
+                log.warning("GISSMO entry %s: %s", ids[i], exc)
+            if progress:
+                progress(i + 1, len(ids), ids[i][0])
+    return len(list(cache.glob("*.xml")))
+
+
+def _same_conditions(new: Compound, old: Compound, limit: float = 0.1) -> bool:
+    """Both entries describe the same signals. Resolved CH2 pairs move a centre by up to ~0.09 ppm;
+    larger differences mean another pH / form of the compound or an incomplete spin system."""
+    a = [c.ppm for c in new.clusters]
+    b = [c.ppm for c in old.clusters if not c.exch]
+    if not a or not b:
+        return False
+    d = np.abs(np.subtract.outer(a, b))
+    return bool(d.min(axis=1).max() <= limit and d.min(axis=0).max() <= limit)
+
+
+def build_gissmo(cache_dir, base: Library, field: int = 600) -> Library:
+    """Library of the fetched spin systems. An entry whose signals disagree with the measured BMRB
+    entry of the same compound is left out, so the measured one stays in use."""
+    out, known, by_id = [], {c.group_key for c in base if c.aqueous}, {c.id: c for c in base}
+    for x in sorted(Path(cache_dir).glob("*.xml")):
+        p = x.with_name(f"{x.stem}.{int(field)}.csv")
+        if not p.exists():
+            continue
+        try:
+            c = parse_gissmo(x.read_text(encoding="utf8"), p.read_text(encoding="utf8"), base, field,
+                             x.stem.split("_", 1)[1])
+        except (ValueError, ET.ParseError) as exc:
+            log.warning("GISSMO %s skipped: %s", x.stem, exc)
+            continue
+        old = by_id.get(c.id)
+        if not c.clusters or (c.group_key in known if old is None else not _same_conditions(c, old)):
+            log.info("GISSMO %s (%s) not used: differs from the measured entry", c.id, c.name)
+            continue
+        out.append(c)
+    return Library(out, {"source": f"GISSMO spin systems at {field} MHz",
+                         "citation": "Dashti H et al. Anal Chem 2017;89:12201; 2018;90:10646"})
+
+
+def install_gissmo(cache_dir=None, field: int = 600, progress=None) -> tuple[int, Path]:
+    """Fetch the GISSMO spin systems (~20-30 min the first time; resumes) and install them as a user
+    library, where they replace the peak-table entries of the same BMRB compounds."""
+    from .model import load_default_library, user_library_dir
+    cache = Path(cache_dir or user_library_dir() / "gissmo_cache")
+    fetch_gissmo(cache, field, progress=progress)
+    lib = build_gissmo(cache, load_default_library(), field)
+    if not len(lib):
+        raise OSError("no GISSMO entries could be downloaded - check the internet connection and try again")
+    out = user_library_dir() / "gissmo.json.gz"
+    lib.save(out)
+    return len(lib), out

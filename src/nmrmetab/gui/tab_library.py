@@ -54,6 +54,9 @@ class LibraryTab(QWidget):
             button("Fetch all listed organisms", lambda: self.fetch_organism(True)),
             button("Update BMRB library from the internet...", self.update_bmrb,
                    "download new BMRB metabolomics entries and rebuild the library (1D + HSQC)"),
+            button("Get GISSMO spin systems...", self.get_gissmo,
+                   "exact multiplets of ~600 BMRB compounds, fitted to measured spectra; they replace the peak-table "
+                   "entries of the same compounds. About 20-30 minutes the first time, resumes when interrupted"),
             button("Import HMDB NMR peak lists (zip)...", self.import_hmdb,
                    "HMDB blocks automated download: get the 'NMR peak lists' archive from hmdb.ca in a browser"),
             button("Import long-format peak table (CSV)...", self.import_long_csv)], form=False))
@@ -70,8 +73,14 @@ class LibraryTab(QWidget):
         right.addWidget(self.plot); right.addWidget(make_table(self.cl_model))
         sp = QSplitter(); sp.addWidget(left); sp.addWidget(right); sp.setStretchFactor(1, 1)
         lay = QVBoxLayout(self); lay.addWidget(sp, 1); lay.addWidget(self.info)
-        state.signals.library_changed.connect(self.refresh)
-        self.refresh()
+        state.signals.library_changed.connect(lambda: self.refresh() if self._loaded else None)
+        self._loaded = False   # the library is loaded when the tab is first shown (faster start-up)
+
+    def showEvent(self, ev):
+        super().showEvent(ev)
+        if not self._loaded:
+            self._loaded = True
+            self.refresh()
 
     @staticmethod
     def _row(*w):
@@ -86,6 +95,7 @@ class LibraryTab(QWidget):
         return all_libraries(self.state)
 
     def refresh(self):
+        self._loaded = True
         from .tab_identify import get_library
         full = self.library()
         lib = get_library(self.state, self.opts.options()) if self.use_filters.isChecked() else full
@@ -145,6 +155,11 @@ class LibraryTab(QWidget):
         run_async(self, work, progress=True, busy_text="Downloading BMRB metabolomics entries...",
                   on_done=lambda r: (self._bump(), self.info.setText(
                       f"Downloaded {r[0]} new BMRB entries; library rebuilt with {r[1]} compounds -> {r[2]}")))
+
+    def get_gissmo(self):
+        from ..library.online import install_gissmo
+        run_async(self, install_gissmo, progress=True, busy_text="Downloading GISSMO spin systems...",
+                  on_done=lambda r: (self._bump(), self.info.setText(f"GISSMO: {r[0]} compounds -> {r[1]}")))
 
     def import_hmdb(self):
         from ..library.online import hmdb_names_from_library, import_hmdb_peaklists

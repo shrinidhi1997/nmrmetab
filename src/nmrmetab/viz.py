@@ -776,9 +776,341 @@ def chromatogram(items, peaks=None, labels=None, fig=None, title="TIC", groups=N
     ax.set_xlabel("retention time (min)")
     ax.set_ylabel("total ion current")
     if len(items) <= 12:
-        ax.legend(fontsize=7)
+        ax.legend(fontsize=7, loc="upper right")      # "best" tests every point of every run: seconds of freeze
     if title:
         ax.set_title(title)
+    return fig
+
+
+# ----------------------------------------------------------------- R-style stacked traces
+STACK_MODES = {"overlay": "overlay (one panel)", "offset": "offset stack (waterfall)",
+               "ridge": "ridgeline (ggridges, filled)", "facet": "facet_wrap (one panel per sample)",
+               "facet_grid": "facet_grid (one row per sample, shared x)"}
+
+
+def stacked_traces(curves, mode="offset", groups=None, fig=None, xlabel="x", ylabel="intensity",
+                   title=None, reverse_x=False, offset=0.6, normalize=True, ncol=None, lw=0.8, fill_alpha=0.35,
+                   label_peaks=None, xlim=None, free_y=False):
+    """Several traces in the styles of R/ggplot2.
+
+    ``curves``: list of (label, x, y). ``mode``: overlay | offset (waterfall with
+    sample labels at the left) | ridge (ggridges-like filled ridgelines) |
+    facet (facet_wrap grid with grey strips) | facet_grid (one row per sample,
+    shared x axis). Colours follow ``groups`` (label -> group) or the sample.
+    ``label_peaks``: {label: [(x, text), ...]} annotations."""
+    if fig is None and mode in ("facet", "facet_grid"):
+        from matplotlib.figure import Figure as _F
+        fig = _F(figsize=(10, max(4.0, min(0.45 * len(curves) + 1.2, 14))) if mode == "facet_grid" else (10, 6))
+    else:
+        fig = _fig(fig, (10, 6))
+    n = len(curves)
+    if not n:
+        return fig
+    labels = [str(c[0]) for c in curves]
+    gvals = [str(groups.get(l, l)) if groups is not None else l for l in labels]
+    cmap = _colors(gvals)
+    strip = {"boxstyle": "square,pad=0.3", "fc": "#D9D9D9", "ec": "none"}
+
+    def _prep(x, y):
+        x = np.asarray(x, float)
+        y = np.asarray(y, float)
+        if xlim is not None:
+            m = (x >= min(xlim)) & (x <= max(xlim))
+            x, y = x[m], y[m]
+        return x, y
+
+    def _ann(ax, lab, x, y, base=0.0, scale=1.0):
+        for xp, txt in (label_peaks or {}).get(lab, []):
+            if not x.size:
+                continue
+            k = int(np.argmin(np.abs(x - xp)))
+            ax.annotate(str(txt)[:24], (xp, base + y[k] * scale), xytext=(0, 6), textcoords="offset points",
+                        rotation=90, fontsize=6, ha="center", va="bottom")
+
+    if mode in ("overlay", "offset", "ridge"):
+        ax = fig.add_subplot(111)
+        prepared = [_prep(x, y) for _, x, y in curves]
+        gmax = max((float(np.nanmax(np.abs(y))) for _, y in prepared if y.size), default=1.0) or 1.0
+        for i, ((lab, _, _), (x, y), g) in enumerate(zip(curves, prepared, gvals)):
+            yy = y / (np.nanmax(np.abs(y)) or 1) if normalize else y / gmax
+            base = 0.0 if mode == "overlay" else (n - 1 - i) * offset
+            col = cmap.get(g)
+            if mode == "ridge":
+                ax.fill_between(x, base, base + yy, color=col, alpha=fill_alpha, lw=0, zorder=2 * (n - i))
+                ax.plot(x, base + yy, color="#333333" if STYLE.get("theme") != "dark" else "#DDDDDD", lw=lw * 0.7,
+                        zorder=2 * (n - i) + 1)
+            else:
+                ax.plot(x, base + yy, color=col, lw=lw, label=lab, zorder=3)
+            if mode != "overlay":
+                ax.annotate(lab, (0, base), xycoords=("axes fraction", "data"), xytext=(-4, 2),
+                            textcoords="offset points", ha="right", va="bottom", fontsize=7, color=col)
+            _ann(ax, lab, x, yy, base)
+        if mode == "overlay":
+            ax.set_ylabel(ylabel + (" (normalised)" if normalize else ""))
+            if n <= 14:
+                ax.legend(fontsize=7, frameon=False, loc="upper right")
+        else:
+            ax.set_yticks([])
+            ax.spines["left"].set_visible(False)
+            ax.set_ylim(-0.05, (n - 1) * offset + 1.15)
+        ax.set_xlabel(xlabel)
+        if reverse_x:
+            ax.invert_xaxis()
+        if title:
+            ax.set_title(title)
+        return fig
+
+    # facets
+    if mode == "facet_grid":
+        nrow, ncols = n, 1
+    else:
+        ncols = ncol or int(np.ceil(np.sqrt(n)))
+        nrow = int(np.ceil(n / ncols))
+    axes = fig.subplots(nrow, ncols, sharex=True, sharey=not free_y and not normalize, squeeze=False)
+    for i, ((lab, x, y), g) in enumerate(zip(curves, gvals)):
+        ax = axes[i // ncols][i % ncols]
+        x, y = _prep(x, y)
+        yy = y / (np.nanmax(np.abs(y)) or 1) if normalize else y
+        ax.plot(x, yy, color=cmap.get(g), lw=lw)
+        if mode == "facet_grid":
+            ax.text(1.01, 0.5, lab, transform=ax.transAxes, va="center", ha="left", fontsize=7, bbox=strip)
+            ax.set_yticks([])
+        else:
+            ax.set_title(lab, fontsize=8, bbox=strip, pad=4)
+        _ann(ax, lab, x, yy)
+        if reverse_x and i == 0:
+            ax.invert_xaxis()
+    for j in range(n, nrow * ncols):
+        axes[j // ncols][j % ncols].set_visible(False)
+    fig.supxlabel(xlabel, fontsize=9)
+    fig.supylabel(ylabel + (" (normalised)" if normalize else ""), fontsize=9)
+    if title:
+        fig.suptitle(title, fontweight="bold")
+    eng = fig.get_layout_engine()
+    if eng is not None and "constrained" in type(eng).__name__.lower():     # figure from a GUI canvas
+        eng.set(h_pad=0.0 if mode == "facet_grid" else 0.04, hspace=0.0 if mode == "facet_grid" else 0.04,
+                w_pad=0.02, wspace=0.02)
+    elif mode == "facet_grid":
+        fig.subplots_adjust(left=0.06, right=0.86, top=0.93 if title else 0.97, bottom=0.08, hspace=0.0)
+    else:
+        fig.subplots_adjust(left=0.07, right=0.98, top=0.9 if title else 0.95, bottom=0.08, hspace=0.35,
+                            wspace=0.15)
+    return fig
+
+
+def stacked_chromatograms(items, mode="offset", groups=None, fig=None, title="TIC", rt_window=None,
+                          ion=None, labels=None, normalize=True, exclude_mz=None, **kw):
+    """Stacked TIC (or extracted-ion, ``ion`` m/z) chromatograms of several runs.
+    ``labels``: sample -> DataFrame (rt_min, name) to annotate identified peaks.
+    ``exclude_mz``: background ions (argon 40, CO2 44, bleed) left out of the TIC."""
+    curves = []
+    for c in items:
+        y = (c.tic(exclude_mz) if exclude_mz else c.tic()) if ion is None else c.eic(ion)
+        curves.append((c.sample_id, c.rt_min, y))
+    lp = None
+    if labels:
+        lp = {k: [(r["rt_min"], r["name"]) for _, r in v.iterrows() if str(r.get("name", "unknown")) != "unknown"]
+              for k, v in labels.items()}
+    return stacked_traces(curves, mode=mode, groups=groups, fig=fig, xlabel="retention time (min)",
+                          ylabel="TIC" if ion is None else f"EIC m/z {ion}", title=title, xlim=rt_window,
+                          normalize=normalize, label_peaks=lp, **kw)
+
+
+def stacked_spectra(items, mode="offset", region=None, groups=None, fig=None, title=None, normalize=True, **kw):
+    """R-style stacked NMR spectra (list of Spectrum1D or a Dataset)."""
+    if hasattr(items, "X"):
+        curves = [(sid, items.ppm, items.X[i]) for i, sid in enumerate(items.sample_ids)]
+        if groups is None and "group" in items.meta:
+            groups = items.meta["group"]
+    else:
+        curves = [(s.sample_id, s.ppm, np.real(s.data)) for s in items]
+    return stacked_traces(curves, mode=mode, groups=groups, fig=fig, xlabel="chemical shift (ppm)",
+                          ylabel="intensity", title=title, reverse_x=True, xlim=region, normalize=normalize, **kw)
+
+
+# ------------------------------------------------------- pre-treatment / QC / extended statistics
+def qc_drift(values: pd.Series, order, qc_mask, corrected: pd.Series | None = None, batch=None, fig=None,
+             title=None):
+    """One feature against injection order: samples (grey) and pooled QCs
+    (coloured), before and - if given - after drift correction."""
+    fig = _fig(fig, (8, 4.5 if corrected is None else 7))
+    order = pd.Series(order, index=values.index).astype(float)
+    qc = pd.Series(qc_mask, index=values.index).astype(bool)
+    panels = [("before", values)] + ([("after", corrected)] if corrected is not None else [])
+    axs = fig.subplots(len(panels), 1, sharex=True, squeeze=False)[:, 0]
+    for ax, (lab, v) in zip(axs, panels):
+        ax.scatter(order[~qc], v[~qc], s=18, color="#9AA3AE", label="samples")
+        ax.scatter(order[qc], v[qc], s=34, color=_c("line", 1), label="QC", zorder=3)
+        o = np.argsort(order[qc].to_numpy())
+        ax.plot(order[qc].to_numpy()[o], v[qc].to_numpy()[o], color=_c("line", 1), lw=0.8, alpha=0.7)
+        if batch is not None:
+            b = pd.Series(batch, index=values.index).astype(str)
+            for x in order.groupby(b).min().sort_values().to_numpy()[1:]:
+                ax.axvline(x - 0.5, color="#555", ls=":", lw=0.8)
+        ax.set_ylabel(f"intensity ({lab})")
+    axs[0].legend(fontsize=8, frameon=False)
+    axs[-1].set_xlabel("injection order")
+    axs[0].set_title(title or str(values.name))
+    return fig
+
+
+def influence_plot(diag: pd.DataFrame, groups=None, fig=None, title="PCA outliers: Hotelling T² vs Q (DModX)"):
+    """SIMCA-style T² vs Q residual plot with both limits."""
+    fig = _fig(fig, (6.5, 5.5))
+    ax = fig.add_subplot(111)
+    g = (groups.reindex(diag.index).astype(str) if groups is not None else pd.Series("all", index=diag.index))
+    cmap = _colors(g.values)
+    for lv in sorted(g.unique(), key=_natural_key):
+        sub = diag[g == lv]
+        ax.scatter(sub["hotelling_T2"], sub["Q_residual"], s=40, color=cmap[lv], label=lv, edgecolor="white", lw=0.5)
+    for col, fn in (("T2_limit", ax.axvline), ("Q_limit", ax.axhline)):
+        v = diag[col].iloc[0] if len(diag) else np.nan
+        if np.isfinite(v):
+            fn(v, color=_c("line", 1), ls="--", lw=0.9)
+    out = diag[diag["T2_outlier"] | diag["Q_outlier"]]
+    for sid, r in out.iterrows():
+        ax.annotate(str(sid), (r["hotelling_T2"], r["Q_residual"]), fontsize=7)
+    ax.set_xlabel("Hotelling T²")
+    ax.set_ylabel("Q residual (SPE)")
+    ax.legend(fontsize=8, frameon=False)
+    ax.set_title(title)
+    return fig
+
+
+def asca_plot(res, effect: str, groups=None, fig=None):
+    """Scores of one ASCA effect (effect + residuals) and its top loadings."""
+    fig = _fig(fig, (11, 5))
+    ax1, ax2 = fig.subplots(1, 2, gridspec_kw={"width_ratios": [1.2, 1]})
+    sc = res.scores[effect]
+    g = (groups.reindex(sc.index).astype(str) if groups is not None else pd.Series("all", index=sc.index))
+    cmap = _colors(g.values)
+    y = sc.columns[1] if sc.shape[1] > 1 else None
+    rng = np.random.default_rng(0)
+    for lv in sorted(g.unique(), key=_natural_key):
+        sub = sc[g == lv]
+        yy = sub[y] if y else rng.uniform(-0.3, 0.3, len(sub))
+        ax1.scatter(sub[sc.columns[0]], yy, s=36, color=cmap[lv], label=lv, edgecolor="white", lw=0.5)
+    ev = res.explained[effect]
+    ax1.set_xlabel(f"PC1 ({ev[0] * 100:.1f} % of effect)")
+    ax1.set_ylabel(f"PC2 ({ev[1] * 100:.1f} % of effect)" if y else "(jitter)")
+    row = res.effects.set_index("effect").loc[effect]
+    ax1.set_title(f"ASCA {effect}: {row['SSQ_percent']:.1f} % SSQ, p = {row['p_value']:.3g}")
+    ax1.legend(fontsize=8, frameon=False)
+    ld = res.loadings[effect].iloc[:, 0]
+    top = ld.abs().sort_values(ascending=False).head(20).index[::-1]
+    ax2.barh([str(i) for i in top], ld[top].values,
+             color=[_c("bar", 0) if v >= 0 else _c("line", 1) for v in ld[top].values])
+    ax2.tick_params(axis="y", labelsize=7)
+    ax2.set_title("PC1 loadings (top 20)")
+    return fig
+
+
+def power_curve(df: pd.DataFrame, fig=None, target: float = 0.8, title="Predicted power"):
+    fig = _fig(fig, (6.5, 4.5))
+    ax = fig.add_subplot(111)
+    ax.plot(df["n_per_group"], df["mean_power"], "o-", color=_c("line", 0), label="mean power")
+    ax.plot(df["n_per_group"], df["median_power"], "s--", color=_c("line", 1), label="median power", ms=4)
+    ax.axhline(target, color="#777", ls=":", lw=0.9)
+    hit = df[df["mean_power"] >= target]
+    if len(hit):
+        n = int(hit["n_per_group"].iloc[0])
+        ax.annotate(f"≈ {n} per group for {target:.0%}", (n, target), xytext=(5, -15), textcoords="offset points",
+                    fontsize=8)
+    ax.set_ylim(0, 1.02)
+    ax.set_xlabel("samples per group")
+    ax.set_ylabel("power")
+    ax.legend(fontsize=8, frameon=False)
+    ax.set_title(title + f" (alpha per test {df['alpha_per_test'].iloc[0]:.2g})")
+    return fig
+
+
+def _spring_layout(nodes, edges, seed=0, iters=200):
+    """Small Fruchterman-Reingold layout (no networkx dependency)."""
+    n = len(nodes)
+    idx = {v: i for i, v in enumerate(nodes)}
+    rng = np.random.default_rng(seed)
+    pos = rng.uniform(-1, 1, (n, 2))
+    if n <= 1:
+        return {v: pos[i] for v, i in idx.items()}
+    k = np.sqrt(4.0 / n)
+    E = np.array([(idx[a], idx[b], abs(w)) for a, b, w in edges]) if edges else np.empty((0, 3))
+    t = 0.2
+    for _ in range(iters):
+        d = pos[:, None, :] - pos[None, :, :]
+        dist = np.linalg.norm(d, axis=2) + 1e-9
+        disp = (d / dist[..., None] * (k * k / dist)[..., None]).sum(1)
+        for a, b, w in E:
+            a, b = int(a), int(b)
+            dv = pos[a] - pos[b]
+            dl = np.linalg.norm(dv) + 1e-9
+            f = dv / dl * dl * dl / k * w
+            disp[a] -= f
+            disp[b] += f
+        ln = np.linalg.norm(disp, axis=1) + 1e-9
+        pos += disp / ln[:, None] * np.minimum(ln, t)[:, None]
+        t *= 0.98
+    return {v: pos[i] for v, i in idx.items()}
+
+
+def correlation_network(edges: pd.DataFrame, fig=None, node_values: pd.Series | None = None,
+                        title="Correlation network"):
+    """Network of significantly correlated features (edges from
+    ``stats.correlation_network``): red = positive, blue = negative, width ~ |r|;
+    nodes sized by degree (coloured by ``node_values``, e.g. log2FC, if given)."""
+    fig = _fig(fig, (8, 7))
+    ax = fig.add_subplot(111)
+    nodes = list(dict.fromkeys(list(edges["source"]) + list(edges["target"])))
+    if not nodes:
+        ax.text(0.5, 0.5, "no correlation passes the threshold", ha="center", va="center", transform=ax.transAxes)
+        ax.axis("off")
+        return fig
+    el = list(zip(edges["source"], edges["target"], edges["r"]))
+    pos = _spring_layout(nodes, el)
+    for a, b, r in el:
+        ax.plot([pos[a][0], pos[b][0]], [pos[a][1], pos[b][1]], color="#C0504D" if r > 0 else "#4F81BD",
+                lw=0.5 + 2.5 * (abs(r) - 0.5) / 0.5 if abs(r) > 0.5 else 0.5, alpha=0.6, zorder=1)
+    deg = pd.Series([a for a, _, _ in el] + [b for _, b, _ in el]).value_counts()
+    xy = np.array([pos[v] for v in nodes])
+    sizes = [40 + 25 * deg.get(v, 0) for v in nodes]
+    if node_values is not None:
+        vals = node_values.reindex(nodes).fillna(0).to_numpy()
+        lim = max(np.abs(vals).max(), 1e-9)
+        sc = ax.scatter(xy[:, 0], xy[:, 1], s=sizes, c=vals, cmap="RdBu_r", vmin=-lim, vmax=lim,
+                        edgecolor="#333", lw=0.5, zorder=2)
+        fig.colorbar(sc, ax=ax, shrink=0.6, label=node_values.name or "value")
+    else:
+        ax.scatter(xy[:, 0], xy[:, 1], s=sizes, color=_c("bar", 0), edgecolor="#333", lw=0.5, zorder=2)
+    for v in nodes:
+        ax.annotate(str(v), pos[v], fontsize=7, ha="center", va="bottom", xytext=(0, 5), textcoords="offset points")
+    ax.margins(0.12)
+    ax.set_axis_off()
+    ax.set_title(title + f" ({len(nodes)} nodes, {len(el)} edges)")
+    return fig
+
+
+def enrichment_plot(df: pd.DataFrame, top: int = 20, fig=None, title="Pathway enrichment (KEGG)"):
+    """MetaboAnalyst-style bubble plot: -log10 p against enrichment ratio (or the
+    number of measured compounds), bubble size = hits, colour = FDR."""
+    fig = _fig(fig, (8, 0.3 * min(top, max(len(df), 1)) + 2))
+    ax = fig.add_subplot(111)
+    if df is None or df.empty:
+        ax.text(0.5, 0.5, "no pathway contains the selected metabolites", ha="center", va="center",
+                transform=ax.transAxes)
+        ax.axis("off")
+        return fig
+    d = df.head(top).iloc[::-1]
+    lp = -np.log10(d["p_value"].clip(lower=1e-300))
+    size = d["hits"] if "hits" in d else d["measured"]
+    q = d["p_adj"] if "p_adj" in d else d["p_value"]
+    sc = ax.scatter(lp, range(len(d)), s=40 + 40 * size, c=q, cmap="viridis_r", vmin=0, vmax=max(0.25, float(q.max())),
+                    edgecolor="#333", lw=0.4)
+    ax.set_yticks(range(len(d)))
+    ax.set_yticklabels([f"{p} ({h}/{m})" if "hits" in d else f"{p} ({m})"
+                        for p, h, m in zip(d["pathway"], size, d["measured"])], fontsize=7)
+    ax.axvline(-np.log10(0.05), color="#777", ls=":", lw=0.8)
+    ax.set_xlabel("-log10 p")
+    fig.colorbar(sc, ax=ax, shrink=0.6, label="FDR")
+    ax.set_title(title)
     return fig
 
 
@@ -798,7 +1130,9 @@ def _themed(fn):
 for _name in ("spectra", "profiling_fit", "compound_overlay", "spectrum_2d", "scores", "loadings_spectrum",
               "volcano", "bar_ranking", "heatmap", "boxplot", "group_bars", "splot", "permutation_plot",
               "roc_plot", "calibration_plot", "trajectory", "dendrogram", "correlation_heatmap",
-              "labelled_spectrum", "labelled_hsqc", "mirror_spectrum", "chromatogram"):
+              "labelled_spectrum", "labelled_hsqc", "mirror_spectrum", "chromatogram", "stacked_traces",
+              "stacked_chromatograms", "stacked_spectra", "qc_drift", "influence_plot", "asca_plot",
+              "power_curve", "correlation_network", "enrichment_plot"):
     if _name in globals():
         globals()[_name] = _themed(globals()[_name])
 del _name

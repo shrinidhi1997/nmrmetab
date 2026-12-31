@@ -48,14 +48,56 @@ def estimate_offset(peaks: pd.DataFrame, library, field_mhz: float = 600.0,
     return best_off
 
 
+# metabolites found in most samples, with sharp signals that hardly depend on pH
+SCALE_MARKERS = ("L-Alanine", "L-Valine", "L-Lactic acid", "L-Isoleucine", "L-Leucine", "L-Threonine", "Glycine",
+                 "Creatine", "Acetic acid", "Succinic acid", "Choline", "Betaine", "L-Methionine", "L-Phenylalanine",
+                 "L-Tyrosine", "D-Glucose", "L-Arginine", "L-Lysine", "Formic acid", "Ethanol", "Pyruvic acid", "Uracil",
+                 "L-Proline", "L-Tryptophan")
+
+
+def scale_offset(peaks: pd.DataFrame, library, field_mhz: float = 600.0, max_offset: float = 0.03,
+                 step: float = 0.001, width: float = 0.0025) -> tuple[float, float]:
+    """Small systematic offset between a spectrum and the library, e.g. TSP instead of DSS as
+    reference (TSP resonates 0.017 ppm upfield of DSS, so everything else appears 0.017 too high).
+
+    Returns ``(offset to add to the spectrum axis, evidence)``; the evidence is the gain of the
+    best offset over no offset in units of the spread over all offsets (> 3.5 is clear)."""
+    clusters = []
+    for n in SCALE_MARKERS:
+        c = next((c for c in library.search(n) if c.name.lower().split("(")[0].strip() == n.lower() and c.aqueous), None)
+        if c is not None:
+            clusters += [cl for cl in c.visible_clusters(ppm_range=(0.5, 9.5)) if len(cl.lines) <= 4
+                         and not 4.4 < cl.ppm < 5.2]
+    pp = np.sort(peaks["ppm"].to_numpy(float))
+    if len(clusters) < 10 or pp.size < 10:
+        return 0.0, 0.0
+    offs = np.arange(-max_offset, max_offset + step / 2, step)
+    score = np.zeros(offs.size)
+    for cl in clusters:
+        x = cl.ppm + np.array([ln[0] for ln in cl.lines]) / field_mhz
+        want = x[None, :] - offs[:, None]
+        k = np.clip(np.searchsorted(pp, want), 1, pp.size - 1)
+        d = np.minimum(np.abs(pp[k] - want), np.abs(pp[k - 1] - want))
+        score += np.exp(-0.5 * (d / width) ** 2).prod(axis=1) * min(cl.nH, 3.0) * len(cl.lines) ** 0.5
+    i = int(np.argmax(score))
+    zero = float(score[np.abs(offs) <= 0.0035].max())          # up to 3 Hz-ish needs no correction
+    spread = float(np.median(np.abs(score - np.median(score))) * 1.4826) or 1.0
+    return float(round(offs[i], 4)), (float(score[i]) - zero) / spread
+
+
 def identify(spectrum, library=None, methods=("match", "shape", "profile"), peaks=None,
              candidates_top: int = 150, ecoli_only: bool = False, reference: dict | None = None,
              hsqc_peaks: pd.DataFrame | None = None, tocsy_peaks: pd.DataFrame | None = None,
              match_kw: dict | None = None, profile_kw: dict | None = None,
              in_house_ids: set | None = None, prefiltered: bool = False,
-             shape_kw: dict | None = None, fusion_weights: dict | None = None) -> dict:
+             shape_kw: dict | None = None, fusion_weights: dict | None = None,
+             auto_scale: bool = True) -> dict:
     """Run the requested identification methods on one processed spectrum and
-    fuse their evidence. Returns a dict of tables (and the profiling result)."""
+    fuse their evidence. Returns a dict of tables (and the profiling result).
+
+    ``auto_scale``: correct a small systematic offset between spectrum and library (see
+    :func:`scale_offset`) for the comparison; ``scale_offset`` in the result holds the value and
+    the ppm values in the tables are on the library (DSS) scale."""
     from ..core.peaks import pick_peaks
     from ..library.model import load_default_library
 
@@ -64,7 +106,16 @@ def identify(spectrum, library=None, methods=("match", "shape", "profile"), peak
         lib = lib.filter(ecoli_only=ecoli_only, dedupe=True)
     if peaks is None:
         peaks = pick_peaks(spectrum, threshold=8, exclude=[(4.4, 5.2), (-0.3, 0.3)])
-    out: dict = {"peaks": peaks}
+    out: dict = {"peaks": peaks, "scale_offset": 0.0}
+    if auto_scale:
+        off, evidence = scale_offset(peaks, lib, spectrum.sf)
+        if evidence > 3.5:
+            out["scale_offset"] = off
+            spectrum = spectrum.copy()
+            spectrum.ppm = spectrum.ppm + off
+            peaks = peaks.assign(ppm=peaks["ppm"] + off)
+            if reference:
+                reference = {**reference, "ppm": reference["ppm"] + off}
     mm = match_peaks(peaks, lib, spectrum.sf, **(match_kw or {}))
     if "match" in methods:
         out["match"] = mm

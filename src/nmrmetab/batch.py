@@ -277,17 +277,26 @@ def run_batch(paths: list[str], sample_ids: list[str] | None = None, groups: dic
         if progress:
             progress(min(i, steps), steps, msg)
 
+    bad: list[str] = []
     if spectra is None:
         spectra = []
         for i, p in enumerate(paths):
             tick(i, f"processing {Path(p).name}")
-            s = nio.read(p, processed=cfg.processing.use_processed, sample_id=ids[i] if ids else None)
-            spectra.append(process_spectrum(s, cfg.processing))
+            try:
+                s = nio.read(p, processed=cfg.processing.use_processed, sample_id=ids[i] if ids else None)
+                spectra.append(process_spectrum(s, cfg.processing))
+            except Exception as exc:      # one unreadable file must not stop the batch
+                from . import errorlog
+                bad.append(f"{ids[i] if ids else Path(p).name}: {exc}")
+                errorlog.record(exc, operation="NMR batch analysis", item=str(p))
+        if not spectra:
+            raise RuntimeError("none of the spectra could be processed: " + "; ".join(bad[:3]))
     sids = [s.sample_id for s in spectra]
     g = pd.Series(groups if groups is not None else {}, dtype=object).reindex(sids)
     g = g.where(g.notna() & (g.astype(str).str.strip() != "") & (g.astype(str) != "nan"), pd.Series(sids, sids))
     g = g.astype(str)
     res = BatchResult(config=cfg, spectra=spectra, groups=g)
+    res.notes += [f"NOT PROCESSED - {b}" for b in bad]
 
     tick(n, "building dataset")
     meta = pd.DataFrame({"group": g})
@@ -311,7 +320,8 @@ def run_batch(paths: list[str], sample_ids: list[str] | None = None, groups: dic
                                                             reference=ref, prefiltered=True)
             except Exception as exc:  # keep the batch going
                 res.notes.append(f"identification failed for {s.sample_id}: {exc}")
-                log.warning("identification failed for %s: %s", s.sample_id, exc)
+                from . import errorlog
+                errorlog.record(exc, operation="NMR identification", item=s.sample_id)
         res.concentrations, res.confidences = compound_tables(res.identifications, ic.min_confidence)
         res.units = "mM" if ref else "a.u. per proton"
         if "profile" not in ic.methods:
@@ -466,3 +476,8 @@ def guess_groups(sample_ids) -> dict:
         base = re.sub(r"(?i)[\s_\-.]*(rep|replicate|r|s|sample|n)?[\s_\-.]*\d+$", "", s).strip(" _-.")
         out[sid] = base or s
     return out if len(set(out.values())) < len(out) else {}
+
+
+def run_batch_job(*args, ctl=None, **kw):
+    """``run_batch`` for a separate process (see nmrmetab.procs)."""
+    return run_batch(*args, progress=ctl.progress if ctl is not None else None, **kw)

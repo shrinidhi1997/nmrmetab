@@ -41,6 +41,47 @@ def compound_from_spectrum(s: Spectrum1D, name: str, regions: list[tuple], compo
                                                               "formula", "inchi")})
 
 
+def compound_from_pure_spectrum(s: Spectrum1D, name: str, n_protons: float | None = None,
+                                compound_id: str | None = None, source: str = "pure spectrum", min_height: float = 0.02,
+                                gap_hz: float = 17.0, exclude=((4.6, 5.0), (-0.5, 0.2)), max_lines: int = 40,
+                                tol: float = 0.03, tags=(), **ids) -> Compound:
+    """Library compound from a whole spectrum of one pure compound, without manual regions.
+
+    Lines above ``min_height`` of the highest line are grouped into multiplets (a gap of more
+    than ``gap_hz`` separates them); proton numbers come from the integrals, scaled to
+    ``n_protons``. ``exclude``: water and the reference signal."""
+    from scipy.signal import find_peaks
+    ppm, y = np.asarray(s.ppm, float), np.asarray(np.real(s.data), float)
+    if ppm[0] > ppm[-1]:
+        ppm, y = ppm[::-1], y[::-1]
+    y = np.clip(y, 0, None)
+    for lo, hi in exclude:
+        y[(ppm >= lo) & (ppm <= hi)] = 0
+    top = float(y.max())
+    if top <= 0:
+        raise ValueError(f"no signals in the spectrum of {name}")
+    pk, _ = find_peaks(y, height=min_height * top, prominence=0.4 * min_height * top)
+    if not pk.size:
+        raise ValueError(f"no peaks found for {name}")
+    step = float(np.median(np.diff(ppm)))
+    clusters = []
+    for idx in np.split(pk, np.flatnonzero(np.diff(ppm[pk]) * s.sf > gap_hz) + 1):
+        idx = np.sort(idx[np.argsort(-y[idx])[:max_lines]])
+        pad = int(round(gap_hz / 2 / s.sf / step))
+        area = float(y[max(0, idx[0] - pad): idx[-1] + pad + 1].sum())
+        h = y[idx]
+        centre = float(np.average(ppm[idx], weights=h))
+        lines = [[round((p - centre) * s.sf, 3), round(float(x / h.sum()), 4)] for p, x in zip(ppm[idx], h)]
+        clusters.append([area, Cluster(ppm=round(centre, 4), nH=1.0, lines=lines, mult=multiplet_from_lines(lines), tol=tol)])
+    total = sum(a for a, _ in clusters)
+    clusters = [c for c in clusters if c[0] >= 0.01 * total]
+    n = float(n_protons or len(clusters))
+    for a, c in clusters:
+        c.nH = round(a / total * n, 2)
+    return Compound(id=compound_id or f"pure:{name}", name=name, clusters=[c for _, c in clusters][::-1], field_mhz=s.sf,
+                    source=source, tags=list(tags), **{k: v for k, v in ids.items() if k in Compound.__dataclass_fields__})
+
+
 def import_peak_table(path_or_df, source: str = "user", default_j_hz: float = 7.0,
                       default_tol: float = 0.03) -> Library:
     df = pd.read_csv(path_or_df) if not isinstance(path_or_df, pd.DataFrame) else path_or_df.copy()

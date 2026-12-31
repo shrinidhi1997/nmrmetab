@@ -2,17 +2,19 @@
 from __future__ import annotations
 
 import logging
+import os
 import sys
+import threading
 from pathlib import Path
 
-from PySide6.QtCore import QSettings, Qt
+from PySide6.QtCore import QObject, QSettings, Qt, QtMsgType, QTimer, Signal, qInstallMessageHandler
 from PySide6.QtGui import QAction, QKeySequence
 from PySide6.QtGui import QActionGroup
 from PySide6.QtWidgets import (QApplication, QDockWidget, QFileDialog, QLabel, QMainWindow,
                                QMessageBox, QPlainTextEdit, QProgressBar, QStackedWidget, QTabWidget,
-                               QToolBar, QVBoxLayout, QWidget)
+                               QToolBar, QToolButton, QVBoxLayout, QWidget)
 
-from .. import __version__
+from .. import __version__, errorlog
 from .state import AppState
 from .tab_2d import TwoDTab
 from .tab_batch import BatchTab
@@ -54,14 +56,23 @@ NIST MSP export), aligned area table → Statistics.</li>
 <p>Reference data: BioMagResBank (Ulrich et al., Nucleic Acids Res. 2008).</p>"""
 
 
+class _LogSignal(QObject):
+    line = Signal(str)
+
+
 class QtLogHandler(logging.Handler):
+    """Log lines may come from any thread; widgets may only be touched by the
+    user-interface thread, so each line travels through a queued signal."""
+
     def __init__(self, widget):
         super().__init__()
-        self.widget = widget
+        self.sig = _LogSignal()
+        widget.setMaximumBlockCount(5000)
+        self.sig.line.connect(widget.appendPlainText, Qt.QueuedConnection)
 
     def emit(self, record):
         try:
-            self.widget.appendPlainText(self.format(record))
+            self.sig.line.emit(self.format(record))
         except RuntimeError:  # the window was closed: detach
             logging.getLogger("nmrmetab").removeHandler(self)
 
@@ -70,6 +81,11 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle(f"nmrmetab {__version__} — NMR metabolomics")
+        from .launch import app_icon
+        self.setWindowIcon(app_icon())
+        self.setAcceptDrops(True)
+        from .convert_dialog import load_msconvert_setting
+        load_msconvert_setting()
         self.state = AppState()
         self.settings = QSettings("nmrmetab", "nmrmetab")
         self.tabs = QTabWidget()
@@ -114,6 +130,21 @@ class MainWindow(QMainWindow):
         self.status = QLabel("Ready")
         self.statusBar().addWidget(self.status, 1)
         self.statusBar().addPermanentWidget(self.progress)
+        self.cancel_btn = QToolButton()
+        self.cancel_btn.setText("Stop analysis")
+        self.cancel_btn.clicked.connect(self.cancel_running)
+        self.cancel_btn.hide()
+        self.statusBar().addPermanentWidget(self.cancel_btn)
+        self.err_btn = QToolButton()
+        self.err_btn.setToolTip("errors recorded since the program was started - click to open the error log")
+        self.err_btn.clicked.connect(lambda: self.show_error_log())
+        self.err_btn.hide()
+        self.statusBar().addPermanentWidget(self.err_btn)
+        self.new_errors = 0
+        self.error_window = None
+        from .errorlog_window import RecordBridge
+        self.bridge = RecordBridge(self)
+        self.bridge.added.connect(self._on_record, Qt.QueuedConnection)
         self._menus()
         self._navbar()
         self.set_mode("1h")
@@ -131,12 +162,27 @@ class MainWindow(QMainWindow):
         else:
             self.resize(1500, 900)
 
+    def open_repository(self):
+        from .repo_window import RepositoryWindow
+        if getattr(self, "repo_win", None) is None:
+            self.repo_win = RepositoryWindow(self)
+        self.repo_win.show()
+        self.repo_win.raise_()
+
     # ----------------------------------------------------------------- menus
     def _menus(self):
         mb = self.menuBar()
         f = mb.addMenu("&File")
         self._act(f, "Open data folder...", self.samples.open_folder, QKeySequence.Open)
         self._act(f, "Add spectrum files...", self.samples.add_files)
+        self._act(f, "Open GC-MS runs (mzML / mzXML / netCDF)...",
+                  lambda: (self.go("gcms"), self.gcms.open_files()))
+        self._act(f, "MS File Converter (raw -> mzML / mzXML / netCDF / CSV)...",
+                  lambda: self.gcms.convert_files())
+        self._act(f, "Published datasets (MetaboLights / Zenodo)...", self.open_repository)
+        self._act(f, "GC-MS spectrum viewer (Thermo-style)...", lambda: self.gcms.view_spectra([]))
+        f.addSeparator()
+        self._act(f, "Create desktop && Start-menu shortcut", self.create_shortcuts)
         f.addSeparator()
         self._act(f, "Open project...", self.open_project)
         self._act(f, "Save project...", self.save_project, QKeySequence.Save)
@@ -170,6 +216,11 @@ class MainWindow(QMainWindow):
             a.setCheckable(True)
             a.setChecked(name == cur)
             ag.addAction(a)
+        from .common import WINDOW_COLOURS
+        WINDOW_COLOURS["on"] = self.settings.value("window_colours", "true") == "true"
+        wc = self._act(v, "Colour each window differently", self.set_window_colours)
+        wc.setCheckable(True)
+        wc.setChecked(WINDOW_COLOURS["on"])
         gt = v.addMenu("Graph theme")
         from .. import viz
         ag2 = QActionGroup(self)
@@ -185,6 +236,7 @@ class MainWindow(QMainWindow):
         self._toggle_explain(ex.isChecked())
         self._act(h, "What do the settings do? (all help texts)", self.all_help)
         self._act(h, "Quick guide", lambda: QMessageBox.information(self, "nmrmetab", HELP.format(v=__version__)))
+        self._act(h, "Error log...", lambda: self.show_error_log(), "Ctrl+L")
         self._act(h, "About", lambda: QMessageBox.about(
             self, "About nmrmetab", f"nmrmetab {__version__}\nPython {sys.version.split()[0]}\n"
             "Core library: nmrglue, NumPy, SciPy, pandas, scikit-learn, statsmodels.\n"
@@ -262,8 +314,26 @@ class MainWindow(QMainWindow):
         bg, fg = MODE_COLORS[mode]
         title, sub = self.MODES[mode]
         self.ws_header.setText(f"<span style='font-size:13pt;font-weight:600;color:{fg}'>{title}</span>"
-                               f"<span style='color:#5B677A'>   {sub}</span>")
+                               f"<span style='color:#6E6457'>   {sub}</span>")
         self.ws_header.setStyleSheet(f"background:{bg};border-radius:8px;padding:6px 12px;")
+        self._tint()
+
+    def _tint(self):
+        """Give the start page, the workspace (by data type) and the results page
+        their own colours; the Samples panel follows the workspace."""
+        from .common import window_stylesheet
+        theme = self.settings.value("ui_theme", "Soft (default)")
+        self.home.setStyleSheet(window_stylesheet("home", theme))
+        self.results.setStyleSheet(window_stylesheet("results", theme))
+        ws = window_stylesheet(self.mode or "1h", theme)
+        self.workspace.setStyleSheet(ws)
+        self.dock.setStyleSheet(ws)
+
+    def set_window_colours(self, on):
+        from .common import WINDOW_COLOURS
+        WINDOW_COLOURS["on"] = bool(on)
+        self.settings.setValue("window_colours", "true" if on else "false")
+        self._tint()
 
     def go(self, where, tab=None):
         """Navigate: 'home', 'results' or a data type ('1h', '2d', 'gcms')."""
@@ -286,6 +356,7 @@ class MainWindow(QMainWindow):
         from .common import apply_ui_theme
         apply_ui_theme(QApplication.instance(), name)
         self.settings.setValue("ui_theme", name)
+        self._tint()
         self.state.signals.spectra_changed.emit()
 
     def set_graph_theme(self, name):
@@ -347,12 +418,41 @@ class MainWindow(QMainWindow):
     # ----------------------------------------------------------------- busy
     busy = 0
 
-    def set_busy(self, busy, text="Working..."):
+    def set_busy(self, busy, text="Working...", cursor=True):
+        """``cursor=False``: work in another process - the window stays fully usable."""
+        from .process_runner import RUNNING
         self.busy = max(self.busy + (1 if busy else -1), 0)
-        self.status.setText(text if busy else "Ready")
-        self.progress.setVisible(busy)
-        self.progress.setRange(0, 0)
-        QApplication.setOverrideCursor(Qt.BusyCursor) if busy else QApplication.restoreOverrideCursor()
+        if busy:
+            self.status.setText(text)
+            self.progress.setRange(0, 0)
+        elif not self.busy:
+            self.status.setText("Ready")
+        self.progress.setVisible(self.busy > 0)
+        self.cancel_btn.setVisible(bool(RUNNING))
+        if cursor:
+            QApplication.setOverrideCursor(Qt.BusyCursor) if busy else QApplication.restoreOverrideCursor()
+
+    def cancel_running(self):
+        from .process_runner import RUNNING
+        for r in list(RUNNING):
+            r.cancel()
+
+    # ----------------------------------------------------------------- error log
+    def show_error_log(self):
+        from .errorlog_window import ErrorLogWindow
+        if self.error_window is None:
+            self.error_window = ErrorLogWindow(self)
+        self.error_window.reload()
+        self.error_window.show(); self.error_window.raise_(); self.error_window.activateWindow()
+        self.new_errors = 0
+        self.err_btn.hide()
+
+    def _on_record(self, rec):
+        self.new_errors += 1
+        self.err_btn.setText(f"{self.new_errors} new error{'s' if self.new_errors > 1 else ''}")
+        self.err_btn.show()
+        if self.error_window is not None and self.error_window.isVisible():
+            self.error_window.reload()
 
     def show_progress(self, i, n, msg):
         self.progress.setRange(0, max(n, 1))
@@ -370,8 +470,9 @@ class MainWindow(QMainWindow):
                 QMessageBox.warning(self, "Save project", "Saved, but these items could not be stored and will be "
                                     "missing when the project is reopened:\n\n" + "\n".join(skipped[:15]))
 
-    def open_project(self):
-        path, _ = QFileDialog.getOpenFileName(self, "Open project", "", "nmrmetab project (*.nmrproj)")
+    def open_project(self, path=None):
+        if not path:
+            path, _ = QFileDialog.getOpenFileName(self, "Open project", "", "nmrmetab project (*.nmrproj)")
         if not path:
             return
         from ..core.project_io import LegacyProjectError
@@ -394,27 +495,165 @@ class MainWindow(QMainWindow):
         s.library_changed.emit()
         self.status.setText(f"Opened {Path(path).name}")
 
+    # ------------------------------------------------------------ files: drop / command line
+    NMR_FILE_EXT = {".dx", ".jdx", ".jcamp", ".fid", ".ft", ".ft1", ".ft2", ".txt"}
+    GC_FILE_EXT = {".cdf", ".nc", ".mzml", ".mzxml", ".raw", ".wiff"}
+
+    def dragEnterEvent(self, ev):
+        if ev.mimeData().hasUrls():
+            ev.acceptProposedAction()
+
+    def dragMoveEvent(self, ev):
+        if ev.mimeData().hasUrls():
+            ev.acceptProposedAction()
+
+    def dropEvent(self, ev):
+        paths = [u.toLocalFile() for u in ev.mimeData().urls() if u.isLocalFile()]
+        ev.acceptProposedAction()
+        if paths:
+            self.open_paths(paths)
+
+    @classmethod
+    def classify_path(cls, path, mode=None) -> str:
+        """'project' | 'gcms' | 'nmr' | 'nmr-folder' | 'table' | '' for a dropped / passed path."""
+        p = Path(path)
+        ext = p.suffix.lower()
+        if ext == ".nmrproj":
+            return "project"
+        if p.is_dir():
+            if ext in (".d", ".raw"):
+                return "gcms"
+            names = {c.name.lower() for c in p.iterdir()} if p.exists() else set()
+            if names & {"fid", "ser", "acqus", "procpar"}:
+                return "nmr-folder"
+            try:
+                from ..gcms.io import find_gcms_files
+                head = [f for f in p.rglob("*") if f.suffix.lower() in cls.GC_FILE_EXT or
+                        (f.is_dir() and f.suffix.lower() == ".d")][:1]
+                if head and not any(p.rglob("acqus")):
+                    return "gcms"
+            except Exception:
+                pass
+            return "nmr-folder"
+        if ext in cls.GC_FILE_EXT:
+            return "gcms"
+        if ext in (".csv", ".xlsx"):
+            return "gcms" if mode == "gcms" and ext == ".csv" else "table"
+        if ext in cls.NMR_FILE_EXT:
+            return "nmr"
+        return ""
+
+    def open_paths(self, paths):
+        """Open dropped / command-line paths by type: projects, GC-MS runs (open or
+        vendor raw - converted with msconvert), NMR folders and spectrum files,
+        feature tables (-> Statistics)."""
+        kinds = {}
+        for p in paths:
+            kinds.setdefault(self.classify_path(p, self.mode), []).append(p)
+        if kinds.get("project"):
+            self.open_project(kinds["project"][0])
+        if kinds.get("gcms"):
+            files = []
+            from ..gcms.io import find_gcms_files
+            for p in kinds["gcms"]:
+                files += [str(f) for f in find_gcms_files(p)]
+            self.go("gcms")
+            if files:
+                self.gcms._add_paths(files)
+        nmr_dirs = kinds.get("nmr-folder", [])
+        for d in nmr_dirs:
+            from ..core.io import find_experiments
+            from .common import run_async
+            run_async(self, find_experiments, d, on_done=self.samples._add_found, busy_text="Scanning folder...")
+        if kinds.get("nmr"):
+            self.samples._add_found([{"path": f, "format": "file", "ndim": 1, "experiment": "1H-1D", "pulprog": "",
+                                      "sample_id": Path(f).stem, "has_pdata": False} for f in kinds["nmr"]])
+        if nmr_dirs or kinds.get("nmr"):
+            self.go("1h")
+        for t in kinds.get("table", []):
+            self.stats.load_table(t)
+            self.go(self.mode if self.mode in ("1h", "2d", "gcms") else "1h", self.stats)
+        if kinds.get(""):
+            self.status.setText("Not recognised: " + ", ".join(Path(p).name for p in kinds[""][:3]))
+
+    def offer_shortcuts(self):
+        self.settings.setValue("shortcut_offered", "true")
+        ans = QMessageBox.question(
+            self, "nmrmetab", "Create a desktop and Start-menu shortcut for nmrmetab?\n\n(Do not copy "
+            "nmrmetab.exe on its own - it needs the _internal folder next to it. Shortcuts can also be made "
+            "later from File > Create desktop & Start-menu shortcut.)", QMessageBox.Yes | QMessageBox.No)
+        if ans == QMessageBox.Yes:
+            self.create_shortcuts()
+
+    def create_shortcuts(self):
+        from .shortcuts import create_shortcuts
+        try:
+            made = create_shortcuts()
+        except Exception as exc:
+            QMessageBox.warning(self, "Shortcuts", f"Could not create the shortcuts:\n{exc}")
+            return
+        QMessageBox.information(self, "Shortcuts", "Created:\n" + "\n".join(str(m) for m in made) +
+                                "\n\nUse these shortcuts instead of copying nmrmetab.exe - the exe needs the "
+                                "_internal folder next to it.")
+
     def closeEvent(self, ev):
+        from .process_runner import RUNNING, stop_all
+        if RUNNING:
+            ans = QMessageBox.question(self, "nmrmetab", "An analysis is still running. Stop it and quit?",
+                                       QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            if ans != QMessageBox.Yes:
+                ev.ignore()
+                return
+            stop_all()
+        self.bridge.close()
         self.settings.setValue("geometry", self.saveGeometry())
         super().closeEvent(ev)
 
 
-def main(argv=None) -> int:
+def _qt_message(kind, ctx, msg):
+    """Messages of the Qt library itself: serious ones go to the error log."""
+    if kind in (QtMsgType.QtCriticalMsg, QtMsgType.QtFatalMsg):
+        errorlog.record(msg, operation="user interface (Qt)", kind="QtCritical",
+                        source=f"{ctx.file}:{ctx.line}" if ctx.file else "")
+    elif kind == QtMsgType.QtWarningMsg:
+        logging.getLogger("nmrmetab").info("Qt: %s", msg)
+
+
+def main(argv=None, splash=None, files=None) -> int:
+    from .launch import _set_app_id, app_icon
+    _set_app_id()
     app = QApplication.instance() or QApplication(argv or sys.argv)
     app.setApplicationName("nmrmetab")
     app.setStyle("Fusion")
     from .common import apply_ui_theme, install_wheel_guard
     install_wheel_guard(app)
     apply_ui_theme(app, QSettings("nmrmetab", "nmrmetab").value("ui_theme", "Soft (default)"))
-    try:
-        from importlib import resources
-        from PySide6.QtGui import QIcon
-        app.setWindowIcon(QIcon(str(resources.files("nmrmetab") / "data" / "icon.png")))
-    except Exception:
-        pass
+    app.setWindowIcon(app_icon())
+    qInstallMessageHandler(_qt_message)
     w = MainWindow()
     w.show()
-    return app.exec()
+    from ..procs import remove_stale_folders
+    threading.Thread(target=remove_stale_folders, daemon=True).start()
+    dog = errorlog.FreezeWatchdog()
+    beat = QTimer(w)
+    beat.timeout.connect(dog.beat)
+    beat.start(500)
+    dog.beat()
+    dog.start()
+    old = [r for r in errorlog.read_records(limit=5, level="crash") if r.get("pid") == os.getpid()]
+    if old:
+        w._on_record(old[0])
+    if splash is not None:
+        splash.finish(w)
+    if files:
+        QTimer.singleShot(300, lambda: w.open_paths(files))
+    if getattr(sys, "frozen", False) and sys.platform.startswith("win") and \
+            w.settings.value("shortcut_offered", "false") != "true":
+        QTimer.singleShot(1500, w.offer_shortcuts)
+    code = app.exec()
+    dog.stop()
+    errorlog.end_session()
+    return code
 
 
 if __name__ == "__main__":  # pragma: no cover

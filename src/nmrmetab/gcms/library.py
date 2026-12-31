@@ -36,9 +36,35 @@ SOURCES = {
     "mona-gcms": {"label": "MoNA GC-MS spectra (experimental EI)", "mona": "GC-MS Spectra"},
     "mona-volatile": {"label": "MoNA Volatile FiehnLib", "mona": "Volatile FiehnLib"},
     "mona-predicted": {"label": "MoNA predicted EI spectra", "mona": "Predicted GCMS EI Spectral Library"},
+    "mona-gc-hrms": {"label": "MoNA GC-HRMS EI library (honey bee and dairy compounds)",
+                     "mona": "Experimental GC-HRMS EI Spectral Library for Honey Bee and Dairy Compounds"},
+    "recetox-metabolome": {"label": "RECETOX Metabolome (EI, TMS/MeOX metabolites + RI; CC BY-NC)", "zenodo": "14291323"},
+    "recetox-exposome": {"label": "RECETOX Exposome (EI, environmental chemicals + RI; CC BY-NC)", "zenodo": "14285896"},
     "massbank": {"label": "MassBank Europe (GC-EI records)",
                  "url": "https://api.github.com/repos/MassBank/MassBank-data/releases/latest"},
 }
+
+# Free libraries that cannot be fetched by a script; download them in a browser and
+# import the MSP file (GUI "Import MSP..." or ``nmrmetab gcms import``).
+MANUAL_SOURCES = {
+    "gmd": {"label": "Golm Metabolome Database (GMD), MeOx-TMS metabolites with RI",
+            "where": "http://gmd.mpimp-golm.mpg.de/download/ -> 'GMD_..._VAR5_ALK_MSP.txt' "
+                     "(VAR5 column, alkane RI; also the MDN35 / FAME-RI files)",
+            "why": "the server refuses automated downloads"},
+    "nist-arus": {"label": "NIST recurrent unidentified GC-MS spectra (urine, food, essential oils)",
+                  "where": "https://chemdata.nist.gov/dokuwiki/doku.php?id=chemdata:nist17:gcms_arus; "
+                           "convert each folder to MSP with NIST Lib2NIST (free) before importing",
+                  "why": "distributed in the binary NIST library format"},
+    "cayman": {"label": "Cayman Spectral Library (forensic drug standards, EI)",
+               "where": "https://www.caymanchem.com/spectrallibrary (free account; choose the NIST/MSP format)",
+               "why": "requires a registered account"},
+    "nist-commercial": {"label": "NIST/EPA/NIH or Wiley EI library (licensed)",
+                        "where": "export from NIST MS Search with Lib2NIST -> MSP (text)",
+                        "why": "commercial licence, cannot be redistributed"},
+}
+# libraries fetched by "download all" (the predicted library is opt-in)
+OPEN_SOURCES = ["fiehnlib", "mona-gcms", "mona-volatile", "mona-gc-hrms", "recetox-metabolome", "recetox-exposome",
+                "massbank"]
 
 
 @dataclass
@@ -101,6 +127,19 @@ class MSLibrary(list):
 _NUM = re.compile(r"[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?")
 
 
+def _peak_numbers(line: str) -> list[float]:
+    """m/z, intensity, m/z, intensity ... of one peak line. Annotations (quoted text, or a
+    third column) contain digits too and must not be read as peaks."""
+    if '"' in line:
+        line = re.sub(r'"[^"]*("|$)', " ; ", line)
+    out = []
+    for part in re.split(r"[;\t]\s*(?=[\d.]+[\s:,]+[\d.])", line) if ";" in line else [line]:
+        nums = _NUM.findall(part.replace(";", " ").replace(":", " "))
+        words = re.search(r"[A-Za-z]{2,}|[\[\]?]", part)
+        out.extend(float(x) for x in (nums[:2] if words else nums[: len(nums) // 2 * 2]))
+    return out
+
+
 def _ri_system(v: float | None) -> str | None:
     if v is None or not np.isfinite(v) or v <= 0:
         return None
@@ -112,8 +151,7 @@ def _parse_block(lines: list, source: str) -> MSEntry | None:
     syn = []
     for ln in lines:
         if in_peaks:
-            nums = _NUM.findall(ln.replace(";", " ").replace(":", " "))
-            peaks.extend(float(x) for x in nums)
+            peaks.extend(_peak_numbers(ln))
             continue
         if ":" not in ln:
             continue
@@ -123,7 +161,10 @@ def _parse_block(lines: list, source: str) -> MSEntry | None:
             in_peaks = True
             continue
         if k == "synon" or k == "synonym":
-            if not v.startswith("$:"):
+            m = re.match(r"RI(?:\s*\(?\w+\)?)?\s*[:=]\s*([\d.]+)\s*$", v)
+            if m and "retention_index" not in meta:     # GMD / NIST: "Synon: RI: 1234.5"
+                meta["retention_index"] = m.group(1)
+            elif not v.startswith("$:"):
                 syn.append(v)
             continue
         meta[k] = v
@@ -248,8 +289,45 @@ def library_files() -> list[Path]:
 
 
 def load_gcms_libraries(extra=None, sources=None) -> MSLibrary:
-    """All libraries in ``~/.nmrmetab/gcms`` (+ ``extra`` files)."""
+    """All libraries in ``~/.nmrmetab/gcms`` (+ ``extra`` files). The parsed spectra are
+    kept in ``~/.nmrmetab/cache`` (reading 44,000 text spectra takes ~30 s, the cache ~2 s)."""
     files = library_files() + [Path(x) for x in (extra or [])]
+    if not extra and not sources:
+        return _cached(files)
+    return _load(files, sources)
+
+
+def _cached(files) -> MSLibrary:
+    """Parsed libraries, re-read whenever a library file or the program version changes.
+    The cache is written and read only by this program in the user's own profile."""
+    import os
+    import pickle
+    from .. import __version__
+    key = [__version__] + [(str(f), f.stat().st_size, f.stat().st_mtime_ns) for f in files]
+    path = GCMS_LIB_DIR.parent / "cache" / "gcms_libraries.pkl"
+    try:
+        with open(path, "rb") as fh:
+            if pickle.load(fh) == key:
+                return pickle.load(fh)
+    except FileNotFoundError:
+        pass
+    except Exception as exc:
+        log.info("library cache not usable (%s) - reading the libraries again", exc)
+    lib = _load(files, None)
+    if len(lib) > 2000:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(f".{os.getpid()}.tmp")
+            with open(tmp, "wb") as fh:
+                pickle.dump(key, fh)
+                pickle.dump(lib, fh, protocol=pickle.HIGHEST_PROTOCOL)
+            tmp.replace(path)
+        except OSError as exc:
+            log.info("library cache not written: %s", exc)
+    return lib
+
+
+def _load(files, sources) -> MSLibrary:
     lib = MSLibrary(name="GC-MS libraries")
     for f in files:
         if sources and not any(s.lower() in f.name.lower() for s in sources):
@@ -257,7 +335,8 @@ def load_gcms_libraries(extra=None, sources=None) -> MSLibrary:
         try:
             lib.extend(read_msp(f))
         except Exception as exc:  # a broken file must not stop the others
-            log.warning("could not read %s: %s", f, exc)
+            from .. import errorlog
+            errorlog.record(exc, operation="reading a spectral library", item=str(f), level="warning")
     return lib
 
 
@@ -307,6 +386,19 @@ def _is_gc_ei(e: MSEntry) -> bool:
     return ("EI" in it and ("GC" in it or "EI-B" in it or "EI-TOF" in it or "EI-QQ" in it)) and st in ("", "MS1", "MS")
 
 
+def tidy_recetox(entries) -> list:
+    """'Tryptophan_4TMS' -> 'Tryptophan (4 TMS)', with the derivative filled in."""
+    out = []
+    for e in entries:
+        m = re.search(r"_(?:(MEOX)_)?(\d*)_?(TMS|TBDMS)", e.name, re.I)
+        if m:
+            e.derivative = " ".join(x for x in ("MeOX" if m[1] else "", m[2], m[3].upper()) if x)
+            iso = re.search(r"isomer\s*_?(\d+)", e.name, re.I)
+            e.name = f"{e.name[:m.start()].strip(' _')} ({e.derivative}{', isomer ' + iso[1] if iso else ''})"
+        out.append(e)
+    return out
+
+
 def fetch_library(key: str, progress=None) -> Path:
     """Download a public EI library into ``~/.nmrmetab/gcms``; returns the file."""
     if key not in SOURCES:
@@ -325,6 +417,11 @@ def fetch_library(key: str, progress=None) -> Path:
         if key == "mona-predicted":
             for e in lib:
                 e.tags.append("predicted")
+    elif "zenodo" in src:
+        from .. import repository
+        ds = repository.describe(f"zenodo:{src['zenodo']}")
+        repository.fetch(next(f for f in ds.files if f.name.lower().endswith(".msp")), tmp)
+        lib = MSLibrary(tidy_recetox(read_msp(tmp, source=src["label"].split(" (")[0])))
     else:  # MassBank: latest GitHub release, NIST-format MSP, GC-EI only
         import json
         import urllib.request
@@ -341,6 +438,24 @@ def fetch_library(key: str, progress=None) -> Path:
         except OSError:
             pass
     log.info("saved %d spectra to %s", len(lib), out)
+    return out
+
+
+def fetch_all(keys=None, progress=None, skip_existing: bool = True) -> dict:
+    """Download every open library (``OPEN_SOURCES``); returns key -> path or error text."""
+    out = {}
+    keys = list(keys or OPEN_SOURCES)
+    for i, k in enumerate(keys):
+        dest = GCMS_LIB_DIR / f"{k}.msp.gz"
+        if skip_existing and dest.exists():
+            out[k] = dest
+            continue
+        if progress:
+            progress(i, len(keys), f"downloading {k}")
+        try:
+            out[k] = fetch_library(k)
+        except Exception as exc:  # one failing source must not stop the others
+            out[k] = f"failed: {exc}"
     return out
 
 

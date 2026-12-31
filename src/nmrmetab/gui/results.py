@@ -137,7 +137,7 @@ class ResultsView(QWidget):
     def _card(self, it, cols):
         f = QFrame()
         f.setObjectName("rcard")
-        f.setStyleSheet("QFrame#rcard{background:white;border:1px solid #E3E8EF;border-radius:10px;}")
+        f.setStyleSheet("QFrame#rcard{background:white;border:1px solid #F3D0D5;border-radius:10px;}")
         v = QVBoxLayout(f)
         head = QHBoxLayout()
         head.addWidget(QLabel(f"<b>{it['title']}</b>  <span style='color:#8A94A6'>{it['source']} · "

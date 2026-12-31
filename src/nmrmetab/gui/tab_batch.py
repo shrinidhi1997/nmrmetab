@@ -485,11 +485,14 @@ class BatchTab(QWidget):
         if cfg.identify.enabled:
             from .tab_identify import all_libraries
             lib = all_libraries(self.state)
+        from .process_runner import ProcessRunner
+        if getattr(self, "runner", None) is not None:
+            return
         self.run_btn.setEnabled(False)
-        self.status.setText("Running... (identification takes ~10 s per sample)")
+        self.status.setText("Running in the background (identification takes ~10 s per sample) - the rest of the "
+                            "program can be used; 'Stop analysis' is at the bottom right.")
 
         def done(res):
-            self.run_btn.setEnabled(True)
             self.result = res
             st = self.state
             for s in res.spectra:
@@ -508,17 +511,20 @@ class BatchTab(QWidget):
             self.summary.setPlainText(res.summary())
             self._show_table(self.table_pick.currentText())
             msg = "Done. " + res.summary().split("\n")[0]
-            if self.out_dir.text().strip():
-                try:
-                    out = B.save_batch(res, self.out_dir.text().strip(), self.figs)
-                    msg += f"  Saved to {out}"
-                except Exception as exc:
-                    msg += f"  (saving failed: {exc})"
             self.status.setText(msg)
+            folder = self.out_dir.text().strip()
+            if folder:
+                run_async(self, B.save_batch, res, folder, self.figs, busy_text="Saving the batch results...",
+                          on_done=lambda out: self.status.setText(f"{msg}  Saved to {out}"))
 
-        w = run_async(self, B.run_batch, paths, ids, self._groups(), cfg, library=lib, on_done=done,
-                      progress=True, busy_text="Batch analysis...")
-        w.signals.error.connect(lambda *_: self.run_btn.setEnabled(True))
+        def end(state):
+            self.runner = None
+            self.run_btn.setEnabled(True)
+            if state != "done":
+                self.status.setText("Stopped." if state == "cancelled" else "Failed - see Help > Error log.")
+
+        self.runner = ProcessRunner(self, B.run_batch_job, paths, ids, self._groups(), cfg, library=lib,
+                                    operation="NMR batch analysis", on_done=done, on_end=end)
 
     # ------------------------------------------------------------- figures
     def redraw(self):

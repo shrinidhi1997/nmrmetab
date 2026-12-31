@@ -44,7 +44,10 @@ class AppState:
         e = self.experiments
         if e.empty:
             return pd.DataFrame()
-        m = e.set_index("sample_id")[["group", "time", "batch", "experiment"]].copy()
+        internal = {"include", "sample_id", "path", "ndim", "pulprog", "has_pdata", "status"}
+        cols = ["group", "time", "batch", "experiment"] + [c for c in e.columns if c not in internal and c not in
+                                                           ("group", "time", "batch", "experiment")]
+        m = e.set_index("sample_id")[[c for c in cols if c in e.columns]].copy()
         for c in ("time",):
             m[c] = pd.to_numeric(m[c], errors="coerce")
         return m

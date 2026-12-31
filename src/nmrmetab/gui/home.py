@@ -63,9 +63,9 @@ class HomePage(QWidget):
         super().__init__(parent)
         outer = QVBoxLayout(self)
         outer.setContentsMargins(40, 30, 40, 30)
-        head = QLabel(f"<span style='font-size:22pt;font-weight:600;color:#46566B'>nmrmetab</span>"
-                      f"<span style='font-size:11pt;color:#8A94A6'>  {__version__}</span><br>"
-                      "<span style='font-size:11pt;color:#5B677A'>What kind of data are you adding?</span>")
+        head = QLabel(f"<span style='font-size:22pt;font-weight:600;color:#76552A'>nmrmetab</span>"
+                      f"<span style='font-size:11pt;color:#A08C70'>  {__version__}</span><br>"
+                      "<span style='font-size:11pt;color:#6E6457'>What kind of data are you adding?</span>")
         outer.addWidget(head)
         outer.addSpacing(14)
         grid = QGridLayout()
