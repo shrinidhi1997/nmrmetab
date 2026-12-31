@@ -105,8 +105,8 @@ def test_project_roundtrip(tmp_path, qtbot, window, spectra_files):
 
 @pytest.mark.realdata
 def test_2d_tab_real(qtbot, window):
-    from conftest import real_path
-    root = real_path("GP2dksA expression", "1-03-26", "GPCONTROL2-HSQC")
+    from conftest import real_2d
+    root = real_2d()
     from nmrmetab.core.io import find_experiments
     w = window
     w.samples._add_found(find_experiments(root))
@@ -134,9 +134,9 @@ def test_click_shows_spectrum(qtbot, window, spectra_files):
 
 @pytest.mark.realdata
 def test_click_2d_sample_opens_2d_tab(qtbot, window):
-    from conftest import real_path
+    from conftest import real_2d
     from nmrmetab.core.io import find_experiments
-    root = real_path("GP2dksA expression", "1-03-26", "GPCONTROL2-HSQC")
+    root = real_2d()
     w = window
     w.samples._add_found(find_experiments(root))
     row = int(w.samples.model.frame.index[w.samples.model.frame["experiment"] == "HSQC"][0])
@@ -167,3 +167,25 @@ def test_colour_dialog(qtbot, window):
     assert viz.STYLE["palette"] == "Dark2" and viz._colors(["ctrl"])["ctrl"] == "#ff0000"
     viz.STYLE.update(palette="default", group_colors={})
     apply_style()
+
+
+def test_nmr_quick_batch_in_separate_process(qtbot, window, spectra_files, tmp_path, monkeypatch):
+    monkeypatch.setenv("NMRMETAB_LOG_DIR", str(tmp_path / "logs"))
+    w, b = window, window.batch
+    bad = tmp_path / "broken.csv"
+    bad.write_text("no spectrum")
+    w.samples._add_found([{"path": str(f), "format": "file", "ndim": 1, "experiment": "1H-1D", "pulprog": "",
+                           "sample_id": f.stem, "has_pdata": False} for f in [*spectra_files[:4], bad]])
+    w.state.experiments["group"] = ["ctrl", "ctrl", "trt", "trt", "trt"]
+    w.state.signals.experiments_changed.emit()
+    b.refresh_samples()
+    b.cfg.processing.baseline_method = "none"
+    b.identify_on.setChecked(False)
+    b.features.setCurrentText("bins")
+    b.out_dir.setText(str(tmp_path / "out"))
+    b.run()
+    assert not b.run_btn.isEnabled() and b.runner is not None
+    qtbot.waitUntil(lambda: w.busy == 0 and b.runner is None, timeout=120000)
+    assert b.run_btn.isEnabled() and len(b.result.spectra) == 4
+    assert any("broken" in n for n in b.result.notes)
+    assert any((tmp_path / "out").rglob("*.csv")) and "Saved to" in b.status.text()

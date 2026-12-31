@@ -55,6 +55,19 @@ def library():
     return load_default_library()
 
 
+def real_2d():
+    """Sample folder with an HSQC, relative to DATA_ROOT: the NMRMETAB_TEST_2D environment
+    variable, else the second line of ``tests/local_data_root.txt``."""
+    rel = os.environ.get("NMRMETAB_TEST_2D")
+    local = Path(__file__).with_name("local_data_root.txt")
+    if not rel and local.exists():
+        lines = local.read_text(encoding="utf8").strip().splitlines()
+        rel = lines[1].strip() if len(lines) > 1 else None
+    if not rel:
+        pytest.skip("no 2D dataset configured")
+    return real_path(*Path(rel).parts)
+
+
 def real_path(*parts):
     p = DATA_ROOT.joinpath(*parts)
     if not p.exists():

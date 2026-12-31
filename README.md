@@ -16,8 +16,8 @@ raw FID / ser  ──►  processing  ──►  dataset  ──►  identificat
 | Who | How |
 |---|---|
 | Researchers on Windows | download `nmrmetab-<version>-windows.zip` from release section on the right side of this page, unzip, run `nmrmetab.exe` (no Python needed); `nmrmetab-cli.exe` in the same folder runs the command-line tools |
-| Python users (scripting) | `pip install nmrmetab` |
-| Python users + GUI | `pip install "nmrmetab[gui]"` then `nmrmetab-gui` |
+| Python users (scripting) | `pip install "git+https://github.com/shrinidhi1997/nmrmetab"` |
+| Python users + GUI | `pip install "nmrmetab[gui] @ git+https://github.com/shrinidhi1997/nmrmetab"` then `nmrmetab-gui` |
 | Developers | `pip install -e ".[gui,dev]"` then `pytest` |
 
 Python ≥ 3.10. Core dependencies: nmrglue, NumPy, SciPy, pandas, scikit-learn,
@@ -100,13 +100,14 @@ Command line: `nmrmetab quick --root <folder> --guess-groups --preset <name> --o
 The **GC-MS** tab (and `nmrmetab gcms analyse`) processes EI GC-MS runs:
 
 * **Formats**: ANDI/AIA netCDF (`.cdf`, exported by Agilent ChemStation/MassHunter, Shimadzu, Thermo,
-  Leco), mzML, mzXML. Vendor raw folders (`.D`, `.raw`, `.qgd`) must be exported to netCDF or converted
-  with ProteoWizard `msconvert`.
+  Leco), mzML, mzXML. Agilent ChemStation `.D` folders (`DATA.MS`) are read directly;
+  other vendor files (Thermo `.raw`, MassHunter `.d`) are converted through ProteoWizard `msconvert`; Shimadzu
+  `.qgd` must be exported to netCDF in GCMSsolution.
 * **Peaks**: Savitzky-Golay smoothing, top-hat baseline, TIC peak detection (S/N, width), AMDIS-like
   deconvolution (model ion, apex coincidence, profile correlation), areas.
 * **Retention index**: Kovats/van den Dool from an n-alkane ladder (auto-detected from an alkane run or a
   CSV `carbon,rt_min`); Fiehn RI supported for FiehnLib.
-* **Library search**: NIST-style match factor and reverse match (0-999, m/z³·I^0.6 weighting with the
+* **Library search**: NIST-style match factor and reverse match (0-999, m/z^1.3·I^0.53 weighting with the
   ratio term), RI penalty, probability, confidence, MSI level 2 when spectrum and RI agree; head-to-tail
   spectrum plot for every hit; labelled TIC figure.
 * **Libraries** (stored in `~/.nmrmetab/gcms`): one-click download of **MoNA RTX5 FiehnLib** (1,118
@@ -119,10 +120,23 @@ The **GC-MS** tab (and `nmrmetab gcms analyse`) processes EI GC-MS runs:
   samples area table, raw / total / internal-standard (e.g. ribitol) normalised -> *Send table to
   Statistics* for PCA, volcano, heatmap, boxplots.
 
+* **Authentic standard**: analyse a run of the 37-component FAME mix measured with the same method and click
+  *Use selected run (37-FAME mix)*; sample peaks that agree in retention time **and** spectrum get MSI level 1.
+  This separates what spectra alone cannot (iso-branched / straight-chain esters, chain lengths, double bonds).
+* The batch runs in its own process: the window stays usable, *Stop analysis* ends it, unreadable files are
+  skipped and listed.
+
 ```
 nmrmetab gcms fetch --source fiehnlib,mona-gcms
+nmrmetab gcms analyse runs/ --reference FAME_mix.mzML --exclude-mz 40,44,207,281
 nmrmetab gcms analyse runs/ --alkanes alkanes.csv --normalise internal_standard --istd ribitol --plot
 ```
+
+## When something goes wrong
+
+*Help → Error log* (Ctrl+L) or `nmrmetab errors --full` shows every error with the operation, the file, the source
+line and the traceback - also freezes and sessions that ended in a crash. *Copy report* gives the text for a bug
+report. The log stays on your computer (`~/.nmrmetab/logs`).
 
 ## Reference libraries
 
@@ -160,7 +174,7 @@ phase-insensitively when the processed 2D spectrum is not perfectly phased.
 ## Command line
 
 ```bash
-nmrmetab scan  "D:/NMR/FAT gp2 expression" --out experiments.csv     # find all experiments
+nmrmetab scan  "D:/NMR/my study" --out experiments.csv     # find all experiments
 nmrmetab quick --root "D:/NMR/study" --guess-groups --dss 0.5 --out quick   # everything, one command
 nmrmetab preset list                                                   # saved batch presets
 nmrmetab gcms fetch --source fiehnlib                                  # public GC-MS library
@@ -168,11 +182,11 @@ nmrmetab gcms analyse gcms_runs/ --plot --out gcms_results             # GC-MS b
 nmrmetab config --out settings.json                                   # every tunable parameter
 nmrmetab process --root "D:/NMR/run1" --config settings.json --format csv,jcamp --plot
 nmrmetab batch   --list experiments.csv --groups groups.csv --out batch    # matrix + bins + MetaboAnalyst
-nmrmetab identify "D:/NMR/HAIRD-60-1H/1" --ref-mM 0.5 --out ident          # match + profile + consensus
+nmrmetab identify "D:/NMR/mix01/1" --ref-mM 0.5 --out ident          # match + profile + consensus
 nmrmetab quantify --list experiments.csv --ref-mM 0.5 --out quant          # concentrations for all samples
 nmrmetab quantify --list experiments.csv --regions regions.csv --ref-mM 0.5  # region integrals
 nmrmetab stats batch/binned_table.csv --groups groups.csv --a control --b RH100 --permutations 200
-nmrmetab 2d "D:/NMR/GPCONTROL2-HSQC/9" --processed --organism eco --out hsqc
+nmrmetab 2d "D:/NMR/sample01-HSQC/9" --processed --organism eco --out hsqc
 nmrmetab identify "D:/NMR/urine01/1" --panel urine --organism hsa --ref-mM 0.5
 nmrmetab library search alanine
 nmrmetab library add-standard "D:/NMR/ALA-STD-1H/1" --name "L-Alanine (in-house)" \
@@ -190,7 +204,7 @@ from nmrmetab.core.binning import bin_spectra
 from nmrmetab.identify import identify
 from nmrmetab import stats, viz
 
-exps = nm.find_experiments("D:/NMR/FAT gp2 expression")
+exps = nm.find_experiments("D:/NMR/my study")
 cfg = PipelineConfig()
 spectra = [process_spectrum(nm.read(e["path"]), cfg.processing) for e in exps if e["ndim"] == 1]
 ds = build_dataset(spectra, cfg.dataset)                  # align, exclude, PQN
@@ -232,7 +246,7 @@ See [docs/METHODS.md](docs/METHODS.md) for details and references.
 
 ## Validation
 
-* 102 automated tests (synthetic ground truth, real Bruker data when present,
+* 197 automated tests (synthetic ground truth, real Bruker data when present,
   headless GUI workflow). Run `pytest`; real-data tests are marked `realdata`.
 * Processing reproduces TopSpin exactly (correlation 1.000 with TopSpin's own
   `1r` when using its phases); automatic phasing is within a few degrees on
@@ -252,9 +266,6 @@ python -m build && twine check dist/*.whl dist/*.tar.gz  # -> wheel + sdist
 twine upload dist/*.whl dist/*.tar.gz                     # needs your PyPI token
 ```
 
-GitHub Actions workflows in `.github/workflows/` run the tests and build both
-on every tagged release (PyPI trusted publishing).
-
 ## Running the tests
 
 ```bash
@@ -264,7 +275,8 @@ pytest -q                      # synthetic-data tests run everywhere
 
 Tests marked `realdata` use real spectra and are skipped unless you point them at a
 data folder: set `NMRMETAB_TEST_DATA=/path/to/data`, or put that path on the first
-line of `tests/local_data_root.txt` (ignored by git). `benchmarks/standards_benchmark.py`
+line of `tests/local_data_root.txt` (ignored by git). The 2D tests also need
+`NMRMETAB_TEST_2D` (or the second line of that file): the HSQC sample folder, relative to the data folder. `benchmarks/standards_benchmark.py`
 reads the same setting.
 
 ## Security and privacy
@@ -274,11 +286,11 @@ reads the same setting.
   nmrmetab 0.5.0 and earlier used Python pickle; the app opens those only after a
   warning, and saving them again converts them to the safe format.
 * nmrmetab collects no usage data. It only connects to the internet when you ask it to
-  download reference data: BMRB (`api.bmrb.io`), MoNA (`mona.fiehnlab.ucdavis.edu`),
-  MassBank (GitHub releases) and KEGG (`rest.kegg.jp`). Downloads are stored in
+  download reference data: BMRB (`api.bmrb.io`), GISSMO (`gissmo.bmrb.io`),
+  MoNA (`mona.fiehnlab.ucdavis.edu`), MassBank (GitHub releases), RECETOX and Zenodo (`zenodo.org`),
+  MetaboLights (`ebi.ac.uk`) and KEGG (`rest.kegg.jp`). Downloads are stored in
   `~/.nmrmetab/`.
-* Release builds are made by GitHub Actions from the tagged source; each release
-  lists SHA-256 checksums of its files. The Windows executable is not code-signed, so
+* Each release lists the SHA-256 checksums of its files. The Windows executable is not code-signed, so
   Windows SmartScreen may ask for confirmation on first start.
 
 ## Citing / data sources

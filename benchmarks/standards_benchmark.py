@@ -20,7 +20,7 @@ import pandas as pd
 import nmrmetab as nm
 from nmrmetab.core.pipeline import ProcessingConfig, process_spectrum
 from nmrmetab.identify import identify
-from nmrmetab.library import load_default_library
+from nmrmetab.library import Library, load_default_library
 
 warnings.filterwarnings("ignore")
 
@@ -56,12 +56,15 @@ def main(argv=None):
                     help="folder holding the standards (default: $NMRMETAB_TEST_DATA or tests/local_data_root.txt)")
     ap.add_argument("--scope", default="all", choices=["all", "ecoli"])
     ap.add_argument("--only", nargs="*")
+    ap.add_argument("--extra", nargs="*", default=[], help="additional library files (.json.gz) to test")
     ap.add_argument("--high", type=float, default=0.8)
     ap.add_argument("--cache", action="store_true", help="store raw tables for fusion_eval.py")
     args = ap.parse_args(argv)
     if not args.root:
         ap.error("give the folder with the standards, or set NMRMETAB_TEST_DATA")
     lib = load_default_library()
+    for f in args.extra:
+        lib = lib.merge(Library.load(f))
     keylib = {c.id: c for c in lib}
     rows = []
     for name, (rel, truth) in STANDARDS.items():

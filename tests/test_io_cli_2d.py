@@ -10,7 +10,7 @@ from nmrmetab.core import processing as P
 from nmrmetab.core.process2d import pick_peaks_2d, projection
 from nmrmetab.core.spectrum import Spectrum2D
 
-from conftest import real_path
+from conftest import real_2d, real_path
 
 
 def test_jcamp_roundtrip(tmp_path, freq_spectrum):
@@ -114,6 +114,6 @@ def test_real_bruker_matches_topspin():
 
 @pytest.mark.realdata
 def test_real_scan_finds_2d():
-    root = real_path("GP2dksA expression", "1-03-26")
+    root = real_2d().parent
     exps = pd.DataFrame(nm.find_experiments(root))
     assert {"HSQC", "TOCSY", "NOESY"} <= set(exps["experiment"])
